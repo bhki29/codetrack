@@ -764,6 +764,12 @@ const BLN_S = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'O
 const dayLabel = (d) => { const [y, m, dd] = d.split('-'); return `${HARI[new Date(+y, +m - 1, +dd, 12).getDay()]}, ${+dd} ${BLN_S[+m - 1]}` }
 const groupDays = (exp) => { const g = {}; exp.forEach((x) => { (g[x.spent_on] = g[x.spent_on] || []).push(x) }); return Object.keys(g).sort().map((d) => ({ date: d, items: g[d], total: sumBy(g[d]) })) }
 const groupCats = (exp) => { const g = {}; exp.forEach((x) => { const k = x.category || 'Tanpa kategori'; g[k] = (g[k] || 0) + +x.amount }); return Object.entries(g).sort((a, b) => b[1] - a[1]) }
+const monthIdx = (a, b) => (+b.slice(0, 4) - +a.slice(0, 4)) * 12 + (+b.slice(5, 7) - +a.slice(5, 7))
+const shiftMonth = (d, n) => { const [y, m, dd] = d.split('-').map(Number); return ymd(new Date(y, m - 1 + n, dd, 12)) }
+const instIdx = (x, P) => monthIdx(x.start_period, P.start)
+const instActive = (x, P) => { const i = instIdx(x, P); return i >= 0 && i < x.tenor }
+const instEnd = (x) => { const [y, m] = shiftMonth(x.start_period, x.tenor - 1).split('-'); return `${BLN_S[+m - 1]} ${y}` }
+const goalStats = (goals, dep) => { const sv = dep.filter((d) => d.kind === 'savings'), ids = new Set(goals.map((g) => g.id)); return { rows: goals.map((g) => ({ g, saved: sumBy(sv.filter((d) => d.goal_id === g.id)) })), total: sumBy(sv), targetTotal: sumBy(goals, (g) => +g.target), loose: sumBy(sv.filter((d) => !d.goal_id || !ids.has(d.goal_id))) } }
 const finTarget = (mode, v, salary) => (mode === 'percent' ? (salary * (+v || 0)) / 100 : +v || 0)
 function useFinSettings(user) {
   const [s, setS] = useState(FIN_DEF), [err, setErr] = useState('')
@@ -776,62 +782,122 @@ function useFinSettings(user) {
   }
   return { s, save, err }
 }
-function computeFin({ s, fixed, exp, dep, per }, off = 0) {
+function computeFin({ s, fixed, exp, dep, per, inst = [] }, off = 0) {
   const P = periodOf(clampDay(s.payday), off), td = today()
   const pr = per.find((x) => x.period_start === P.start)
-  const salary = pr ? +pr.amount + +pr.extra : +s.salary || 0
-  const fixedTotal = sumBy(fixed), paid = fixed.filter((x) => (x.paid_periods || []).includes(P.start)).length
+  const salary = pr ? +pr.amount + +pr.extra : 0
+  const isCur0 = td >= P.start && td <= P.end, paidIn = (x) => (x.paid_periods || []).includes(P.start)
+  const fixedP = fixed.filter((x) => x.period_start === P.start || (!x.period_start && isCur0))
+  const fixedTotal = sumBy(fixedP), paid = fixedP.filter(paidIn).length
+  const instP = inst.filter((x) => instActive(x, P)), instTotal = sumBy(instP), instPaid = instP.filter(paidIn).length
+  const instRemain = sumBy(instP, (x) => +x.amount * (x.tenor - instIdx(x, P) - (paidIn(x) ? 1 : 0)))
   const sv = finTarget(s.savings_mode, s.savings_value, salary), em = finTarget(s.em_mode, s.em_value, salary)
   const inP = (d) => d >= P.start && d <= P.end
   const expP = exp.filter((x) => inP(x.spent_on)), spent = sumBy(expP)
   const spentToday = sumBy(exp.filter((x) => x.spent_on === td)), spentBefore = sumBy(expP.filter((x) => x.spent_on < td))
-  const avail = salary - fixedTotal - sv - em, isCur = td >= P.start && td <= P.end
+  const avail = salary - fixedTotal - instTotal - sv - em, isCur = isCur0
   const remDays = isCur ? Math.round((new Date(P.next + 'T12:00:00') - new Date(td + 'T12:00:00')) / 864e5) : 0
   const base = P.days ? avail / P.days : 0
   const allow = Math.floor(isCur && remDays > 0 ? (avail - spentBefore) / remDays : base)
   const depP = dep.filter((d) => inP(d.deposited_on)), savedP = sumBy(depP.filter((d) => d.kind === 'savings'))
   const emSavedP = sumBy(depP.filter((d) => d.kind === 'emergency'))
   const elapsed = isCur ? Math.max(1, Math.round((new Date(td + 'T12:00:00') - new Date(P.start + 'T12:00:00')) / 864e5) + 1) : P.days
-  return { P, salary, fixedTotal, paid, sv, em, avail, spent, spentToday, expP, depP, isCur, remDays, base: Math.floor(base), allow, savedP, emSavedP, elapsed, avgDay: Math.round(spent / (elapsed || 1)), left: avail - spent }
+  return { P, salary, fixedTotal, fixedP, instP, instTotal, instPaid, instRemain, paid, sv, em, avail, spent, spentToday, expP, depP, isCur, remDays, base: Math.floor(base), allow, savedP, emSavedP, elapsed, avgDay: Math.round(spent / (elapsed || 1)), left: avail - spent }
 }
+const fmtTgl = (d) => { const [y, m, dd] = d.split('-'); return `${+dd} ${BLN_S[+m - 1]} ${y}` }
 async function exportFinPdf(data, off, email) {
   const { jsPDF } = await import('jspdf')
   const c = computeFin(data, off), doc = new jsPDF({ unit: 'mm', format: 'a4' }), { s } = data
+  const ML = 14, TW = 182, PW = 210, BOTTOM = 282
   let y = 18
-  const nl = (n = 5.5) => { y += n; if (y > 278) { doc.addPage(); y = 18 } }
-  const H = (t) => { nl(4); doc.setFont('helvetica', 'bold'); doc.setFontSize(12); doc.text(t, 14, y); nl(7) }
-  const L = (a, b, bold) => { doc.setFont('helvetica', bold ? 'bold' : 'normal'); doc.setFontSize(10); doc.text(String(a).slice(0, 70), 14, y); if (b !== undefined) doc.text(String(b), 196, y, { align: 'right' }); nl() }
-  doc.setFont('helvetica', 'bold'); doc.setFontSize(18); doc.text('Laporan Keuangan CodeTrack', 14, y); nl(7)
-  doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.text(`Periode ${c.P.start} s/d ${c.P.end} | ${email} | dicetak ${today()}`, 14, y); nl(4)
+  const ensure = (h) => { if (y + h > BOTTOM) { doc.addPage(); y = 18 } }
+  const H = (t) => { ensure(24); y += 3; doc.setFont('helvetica', 'bold'); doc.setFontSize(12); doc.setTextColor(30, 41, 59); doc.text(t, ML, y); y += 3 }
+  const note = (t) => { doc.setFont('helvetica', 'italic'); doc.setFontSize(9); doc.setTextColor(100, 116, 139); doc.text(t, ML, y + 4); y += 8 }
+  // tabel: head = judul kolom, rows = [{ c: [sel...], bold }] atau array sel, w = lebar kolom (mm, total 182), al = 'l' | 'r' | 'c' per kolom
+  const table = (head, rows, w, al = []) => {
+    const pad = 2, lh = 4.2, fs = 9
+    const draw = (cells, { bold = false, fill = null, color = [30, 41, 59] } = {}) => {
+      doc.setFont('helvetica', bold ? 'bold' : 'normal'); doc.setFontSize(fs)
+      const lines = cells.map((t, i) => doc.splitTextToSize(String(t ?? ''), w[i] - pad * 2))
+      const h = Math.max(...lines.map((l) => l.length)) * lh + pad * 2 - 0.6
+      if (y + h > BOTTOM) { doc.addPage(); y = 18; draw(head, { bold: true, fill: [226, 232, 240] }); doc.setFont('helvetica', bold ? 'bold' : 'normal'); doc.setFontSize(fs) }
+      let x = ML
+      cells.forEach((_, i) => {
+        if (fill) { doc.setFillColor(...fill); doc.rect(x, y, w[i], h, 'F') }
+        doc.setDrawColor(203, 213, 225); doc.setLineWidth(0.2); doc.rect(x, y, w[i], h, 'S')
+        doc.setTextColor(...color); doc.setFont('helvetica', bold ? 'bold' : 'normal'); doc.setFontSize(fs)
+        const a = al[i] || 'l', tx = a === 'r' ? x + w[i] - pad : a === 'c' ? x + w[i] / 2 : x + pad
+        lines[i].forEach((ln, k) => doc.text(ln, tx, y + pad + 2.8 + k * lh, a === 'l' ? undefined : { align: a === 'r' ? 'right' : 'center' }))
+        x += w[i]
+      })
+      y += h
+    }
+    ensure(8 + lh * 2)
+    draw(head, { bold: true, fill: [226, 232, 240] })
+    rows.forEach((r) => { const o = Array.isArray(r) ? { c: r } : r; draw(o.c, { bold: o.bold, fill: o.bold ? [241, 245, 249] : null }) })
+    y += 4
+  }
+
+  // judul & periode di tengah halaman
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(18); doc.setTextColor(30, 41, 59)
+  doc.text('Laporan Keuangan CodeTrack', PW / 2, y, { align: 'center' }); y += 7
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(11); doc.setTextColor(71, 85, 105)
+  doc.text(`Periode ${fmtTgl(c.P.start)} s/d ${fmtTgl(c.P.end)}`, PW / 2, y, { align: 'center' }); y += 5.5
+  doc.setFontSize(9); doc.setTextColor(100, 116, 139)
+  doc.text(`${email} | dicetak ${fmtTgl(today())}`, PW / 2, y, { align: 'center' }); y += 4
+
   H('Ringkasan')
-  L(`Gaji (disimpan di ${s.salary_bank || '-'})`, rp(c.salary)); L('Biaya Rutin', rp(c.fixedTotal)); L('Tabungan (target)', rp(c.sv)); L('Dana darurat (setoran)', rp(c.em))
-  L('Tersedia untuk jatah harian', rp(c.avail), true); L('Jatah dasar per hari', rp(c.base)); L('Total pengeluaran', rp(c.spent)); L('Sisa periode', rp(c.left), true)
-  H(`Biaya Rutin (${c.paid} dari ${data.fixed.length} dibayar)`)
-  data.fixed.forEach((x) => L(`${(x.paid_periods || []).includes(c.P.start) ? '[x]' : '[ ]'} ${x.name}`, rp(x.amount)))
-  H('Tabungan'); L(`Disimpan di ${s.savings_bank || '-'}`); L(`Setoran periode ini (target ${rp(c.sv)})`, rp(c.savedP))
-  H('Dana Darurat'); L(`Disimpan di ${s.em_bank || '-'}`); L(`Setoran periode ini (target ${rp(c.em)})`, rp(c.emSavedP))
+  table(['Keterangan', 'Nominal'], [
+    [`Gaji (disimpan di ${s.salary_bank || '-'})`, rp(c.salary)], ['Biaya Rutin', rp(c.fixedTotal)], ['Cicilan', rp(c.instTotal)],
+    ['Tabungan (target)', rp(c.sv)], ['Dana darurat (setoran)', rp(c.em)],
+    { c: ['Tersedia untuk jatah harian', rp(c.avail)], bold: true }, ['Jatah dasar per hari', rp(c.base)], ['Total pengeluaran', rp(c.spent)],
+    { c: ['Sisa periode', rp(c.left)], bold: true },
+  ], [122, 60], ['l', 'r'])
+
+  H(`Biaya Rutin (${c.paid} dari ${c.fixedP.length} dibayar)`)
+  if (!c.fixedP.length) note('Belum ada biaya rutin di periode ini.')
+  else table(['No', 'Nama', 'Status', 'Nominal'], [...c.fixedP.map((x, i) => [i + 1, x.name, (x.paid_periods || []).includes(c.P.start) ? 'Dibayar' : 'Belum', rp(x.amount)]), { c: ['', 'Total', '', rp(c.fixedTotal)], bold: true }], [12, 90, 30, 50], ['c', 'l', 'c', 'r'])
+
+  H(`Cicilan (${c.instP.length} aktif, ${c.instPaid} dibayar)`)
+  if (!c.instP.length) note('Tidak ada cicilan aktif di periode ini.')
+  else table(['No', 'Nama', 'Platform', 'Cicilan ke', 'Status', 'Nominal'], [...c.instP.map((x, i) => [i + 1, x.name, x.platform || '-', `${instIdx(x, c.P) + 1} / ${x.tenor}`, (x.paid_periods || []).includes(c.P.start) ? 'Dibayar' : 'Belum', rp(x.amount)]), { c: ['', 'Total bulan ini', '', '', '', rp(c.instTotal)], bold: true }, { c: ['', 'Sisa seluruh cicilan', '', '', '', rp(c.instRemain)], bold: true }], [10, 52, 30, 24, 22, 44], ['c', 'l', 'l', 'c', 'c', 'r'])
+
+  const gs = goalStats(data.goals || [], data.dep)
+  H('Tabungan')
+  table(['Tujuan', 'Bank', 'Target', 'Tertabung'], [
+    ...gs.rows.map(({ g, saved }) => [g.name, g.bank || '-', rp(g.target), rp(saved)]),
+    ...(gs.loose ? [['Tanpa tujuan', '-', '-', rp(gs.loose)]] : []),
+    { c: ['Total ditabung (semua tujuan)', '', '', rp(gs.total)], bold: true },
+    [`Setoran periode ini (target ${rp(c.sv)})`, '', '', rp(c.savedP)],
+  ], [72, 34, 38, 38], ['l', 'l', 'r', 'r'])
+
+  H('Dana Darurat')
+  table(['Keterangan', 'Nominal'], [['Disimpan di', s.em_bank || '-'], [`Setoran periode ini (target ${rp(c.em)})`, rp(c.emSavedP)]], [122, 60], ['l', 'r'])
+
   H(`Ringkasan Pengeluaran (${c.expP.length} transaksi)`)
-  L('Total pengeluaran', rp(c.spent), true); L(`Rata-rata per hari (${c.elapsed} hari)`, rp(c.avgDay))
-  if (!c.expP.length) L('Belum ada pengeluaran tercatat di periode ini.')
-  groupCats(c.expP).forEach(([k, v]) => L(`${k} (${c.spent ? Math.round((v / c.spent) * 100) : 0}%)`, rp(v)))
-  H('Riwayat Pengeluaran per Hari')
-  groupDays(c.expP).forEach((g) => {
-    L(`${dayLabel(g.date)} ${g.date.slice(0, 4)}`, rp(g.total), true)
-    g.items.forEach((x) => L(`    ${x.category || '-'}${x.note ? ' - ' + x.note : ''}`, rp(x.amount)))
-  })
+  if (!c.expP.length) note('Belum ada pengeluaran tercatat di periode ini.')
+  else table(['Kategori', 'Persen', 'Nominal'], [
+    ...groupCats(c.expP).map(([k, v]) => [k, `${c.spent ? Math.round((v / c.spent) * 100) : 0}%`, rp(v)]),
+    { c: ['Total pengeluaran', '', rp(c.spent)], bold: true },
+    [`Rata-rata per hari (${c.elapsed} hari)`, '', rp(c.avgDay)],
+  ], [102, 26, 54], ['l', 'c', 'r'])
+
+  if (c.expP.length) {
+    H('Riwayat Pengeluaran per Hari')
+    const rows = []
+    groupDays(c.expP).forEach((g) => {
+      g.items.forEach((x, i) => rows.push([i === 0 ? `${dayLabel(g.date)} ${g.date.slice(0, 4)}` : '', x.category || '-', x.note || '', rp(x.amount)]))
+      rows.push({ c: ['', 'Total hari ini', '', rp(g.total)], bold: true })
+    })
+    table(['Tanggal', 'Kategori', 'Catatan', 'Nominal'], rows, [38, 38, 62, 44], ['l', 'l', 'l', 'r'])
+  }
+
   if (c.depP.length) {
     H('Riwayat Setoran')
-    ;[...c.depP].sort((a, b) => a.deposited_on.localeCompare(b.deposited_on)).forEach((d) => L(`${d.deposited_on}  ${d.kind === 'savings' ? 'Tabungan' : 'Dana darurat'}`, rp(d.amount)))
+    const goalName = (d) => ((data.goals || []).find((g) => g.id === d.goal_id) || {}).name
+    table(['Tanggal', 'Jenis', 'Nominal'], [...c.depP].sort((a, b) => a.deposited_on.localeCompare(b.deposited_on)).map((d) => [fmtTgl(d.deposited_on), d.kind === 'savings' ? 'Tabungan' + (goalName(d) ? ' - ' + goalName(d) : '') : 'Dana darurat', rp(d.amount)]), [38, 90, 54], ['l', 'l', 'r'])
   }
   doc.save(`laporan-keuangan-${c.P.start}.pdf`)
-}
-function exportFinCsv(data, off) {
-  const c = computeFin(data, off), rows = [['Jenis', 'Nama / Kategori', 'Tanggal', 'Nominal', 'Keterangan']]
-  rows.push(['Gaji', 'Gaji periode', c.P.start, c.salary, `Disimpan di ${data.s.salary_bank || '-'}`])
-  data.fixed.forEach((x) => rows.push(['Biaya rutin', x.name, '', x.amount, (x.paid_periods || []).includes(c.P.start) ? 'dibayar' : 'belum dibayar']))
-  ;[...c.expP].sort((a, b) => a.spent_on.localeCompare(b.spent_on)).forEach((x) => rows.push(['Pengeluaran', x.category || '', x.spent_on, x.amount, x.note || '']))
-  c.depP.forEach((d) => rows.push([d.kind === 'savings' ? 'Setoran tabungan' : 'Setoran dana darurat', '', d.deposited_on, d.amount, '']))
-  saveFile(`keuangan-${c.P.start}.csv`, toCsv(rows))
 }
 
 function Field({ value, onSave, type = 'text', className = '', ...p }) {
@@ -843,9 +909,9 @@ function Field({ value, onSave, type = 'text', className = '', ...p }) {
 const ModeToggle = ({ mode, onChange }) => (
   <span className="inline-flex gap-1.5">{[['percent', 'Persen'], ['amount', 'Nominal']].map(([k, l]) => <button key={k} type="button" onClick={() => onChange(k)} className={mode === k ? btn + ' !px-2.5 !py-1 !text-xs' : ghost + ' !px-2.5 !py-1 !text-xs'}>{l}</button>)}</span>
 )
-function Stat({ t, v, s, hl, children }) {
+function Stat({ t, v, s, hl, cls = '', children }) {
   return (
-    <div className={card + (hl ? ' !bg-indigo-600 !border-indigo-500 text-white' : '')}>
+    <div className={card + (hl ? ' !bg-indigo-600 !border-indigo-500 text-white' : '') + (cls ? ' ' + cls : '')}>
       <p className={`text-[11px] font-mono uppercase ${hl ? 'text-indigo-200' : 'text-slate-400'}`}>{t}</p>
       <p className="text-xl sm:text-2xl font-extrabold mt-1.5 break-words">{v}</p>
       <div className={`text-xs mt-0.5 ${hl ? 'text-indigo-100' : sub}`}>{s}</div>{children}
@@ -879,11 +945,66 @@ function FixedModal({ x, onSave, onClose }) {
     </Dialog>
   )
 }
-function DepositModal({ kind, onSave, onClose }) {
-  const [f, setF] = useState({ amount: '', on: today() })
+function ExpenseModal({ x, onSave, onClose }) {
+  const [f, setF] = useState({ spent_on: x.spent_on, amount: x.amount, category: x.category || '', note: x.note || '' })
+  const custom = f.category && !FIN_CATS.some((k) => k.n === f.category)
+  return (
+    <Dialog title="Edit Pengeluaran" onClose={onClose}>
+      <form onSubmit={(e) => { e.preventDefault(); onSave(x.id, { spent_on: f.spent_on, amount: +f.amount || 0, category: f.category.trim() || null, note: f.note.trim() || null }) }} className="space-y-3.5">
+        <label className="block"><span className={cap}>Tanggal</span><input className={inp + ' mt-1.5'} type="date" value={f.spent_on} onChange={(e) => setF({ ...f, spent_on: e.target.value })} required autoFocus /></label>
+        <label className="block"><span className={cap}>Nominal (Rp)</span><input className={inp + ' mt-1.5'} type="number" min="1" value={f.amount} onChange={(e) => setF({ ...f, amount: e.target.value })} required /></label>
+        <label className="block"><span className={cap}>Kategori</span>
+          <select className={inp + ' mt-1.5'} value={f.category} onChange={(e) => setF({ ...f, category: e.target.value })}>
+            <option value="">Tanpa kategori</option>
+            {custom && <option value={f.category}>{f.category}</option>}
+            {FIN_CATS.map((k) => <option key={k.n} value={k.n}>{k.i} {k.n}</option>)}
+          </select>
+        </label>
+        <label className="block"><span className={cap}>Catatan</span><input className={inp + ' mt-1.5'} maxLength={80} value={f.note} onChange={(e) => setF({ ...f, note: e.target.value })} /></label>
+        <div className="flex justify-end gap-2 pt-1"><button type="button" onClick={onClose} className={ghost}>Batal</button><button className={btn}>Simpan</button></div>
+      </form>
+    </Dialog>
+  )
+}
+function GoalModal({ x, onSave, onClose }) {
+  const [f, setF] = useState({ name: x.name || '', target: x.target || '', bank: x.bank || '' })
+  return (
+    <Dialog title={x.id ? 'Edit Tujuan Tabungan' : 'Tambah Tujuan Tabungan'} onClose={onClose}>
+      <form onSubmit={(e) => { e.preventDefault(); onSave(x.id, { name: f.name.trim(), target: +f.target || 0, bank: f.bank.trim() || null }) }} className="space-y-3.5">
+        <label className="block"><span className={cap}>Nabung untuk apa</span><input className={inp + ' mt-1.5'} maxLength={60} placeholder="Mis. Laptop Baru, Liburan, Dana Nikah" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} required autoFocus /></label>
+        <label className="block"><span className={cap}>Target tabungan (Rp)</span><input className={inp + ' mt-1.5'} type="number" min="1" value={f.target} onChange={(e) => setF({ ...f, target: e.target.value })} required /></label>
+        <label className="block"><span className={cap}>Disimpan di bank</span><input className={inp + ' mt-1.5'} maxLength={40} placeholder="Mis. SeaBank" value={f.bank} onChange={(e) => setF({ ...f, bank: e.target.value })} /></label>
+        <div className="flex justify-end gap-2 pt-1"><button type="button" onClick={onClose} className={ghost}>Batal</button><button className={btn}>Simpan</button></div>
+      </form>
+    </Dialog>
+  )
+}
+const PLATFORMS = ['Shopee PayLater', 'SPinjam', 'Kredivo', 'Akulaku', 'GoPay Later', 'Traveloka PayLater', 'Home Credit', 'Kartu Kredit', 'Bank', 'Leasing']
+function InstallModal({ x, onSave, onClose }) {
+  const [f, setF] = useState({ name: x.name || '', platform: x.platform || '', amount: x.amount || '', tenor: x.tenor || 6, due_day: x.due_day || '', done: 0 })
+  return (
+    <Dialog title={x.id ? 'Edit Cicilan' : 'Tambah Cicilan'} onClose={onClose}>
+      <form onSubmit={(e) => { e.preventDefault(); onSave(x.id, { name: f.name.trim(), platform: f.platform.trim() || null, amount: +f.amount || 0, tenor: Math.min(120, Math.max(1, Math.round(+f.tenor) || 1)), due_day: f.due_day ? clampDay(f.due_day) : null }, Math.max(0, Math.round(+f.done) || 0)) }} className="space-y-3.5">
+        <label className="block"><span className={cap}>Cicilan untuk apa</span><input className={inp + ' mt-1.5'} maxLength={60} placeholder="Mis. HP, Motor, Laptop" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} required autoFocus /></label>
+        <label className="block"><span className={cap}>Platform</span><input className={inp + ' mt-1.5'} list="fin-plat" maxLength={40} placeholder="Mis. Shopee PayLater, Kredivo" value={f.platform} onChange={(e) => setF({ ...f, platform: e.target.value })} /><datalist id="fin-plat">{PLATFORMS.map((p) => <option key={p} value={p} />)}</datalist></label>
+        <div className="grid grid-cols-2 gap-3">
+          <label className="block"><span className={cap}>Cicilan / bulan (Rp)</span><input className={inp + ' mt-1.5'} type="number" min="1" value={f.amount} onChange={(e) => setF({ ...f, amount: e.target.value })} required /></label>
+          <label className="block"><span className={cap}>Tenor (bulan)</span><input className={inp + ' mt-1.5'} type="number" min="1" max="120" value={f.tenor} onChange={(e) => setF({ ...f, tenor: e.target.value })} required /></label>
+          <label className="block"><span className={cap}>Jatuh tempo tgl</span><input className={inp + ' mt-1.5'} type="number" min="1" max="28" value={f.due_day} onChange={(e) => setF({ ...f, due_day: e.target.value })} /></label>
+          {!x.id && <label className="block"><span className={cap}>Sudah berjalan (bulan)</span><input className={inp + ' mt-1.5'} type="number" min="0" value={f.done} onChange={(e) => setF({ ...f, done: e.target.value })} /></label>}
+        </div>
+        <p className={`text-xs ${sub}`}>Cicilan otomatis muncul di tiap periode sampai tenornya habis. {!x.id && 'Isi "sudah berjalan" kalau cicilan ini sudah dibayar beberapa bulan.'}</p>
+        <div className="flex justify-end gap-2 pt-1"><button type="button" onClick={onClose} className={ghost}>Batal</button><button className={btn}>Simpan</button></div>
+      </form>
+    </Dialog>
+  )
+}
+function DepositModal({ kind, goals, onSave, onClose }) {
+  const [f, setF] = useState({ amount: '', on: today(), goal: goals[0]?.id || '' })
   return (
     <Dialog title={kind === 'savings' ? 'Setor Tabungan' : 'Setor Dana Darurat'} onClose={onClose}>
-      <form onSubmit={(e) => { e.preventDefault(); onSave({ kind, amount: +f.amount || 0, deposited_on: f.on }) }} className="space-y-3.5">
+      <form onSubmit={(e) => { e.preventDefault(); onSave({ kind, amount: +f.amount || 0, deposited_on: f.on, ...(kind === 'savings' ? { goal_id: f.goal || null } : {}) }) }} className="space-y-3.5">
+        {kind === 'savings' && <label className="block"><span className={cap}>Untuk tujuan</span><select className={inp + ' mt-1.5'} value={f.goal} onChange={(e) => setF({ ...f, goal: e.target.value })}>{goals.map((g) => <option key={g.id} value={g.id}>{g.name}{g.bank ? ' (' + g.bank + ')' : ''}</option>)}<option value="">Tanpa tujuan</option></select></label>}
         <label className="block"><span className={cap}>Jumlah (Rp)</span><input className={inp + ' mt-1.5'} type="number" min="1" value={f.amount} onChange={(e) => setF({ ...f, amount: e.target.value })} required autoFocus /></label>
         <label className="block"><span className={cap}>Tanggal</span><input className={inp + ' mt-1.5'} type="date" value={f.on} onChange={(e) => setF({ ...f, on: e.target.value })} required /></label>
         <div className="flex justify-end gap-2 pt-1"><button type="button" onClick={onClose} className={ghost}>Batal</button><button className={btn}>Simpan</button></div>
@@ -892,11 +1013,17 @@ function DepositModal({ kind, onSave, onClose }) {
   )
 }
 
-function Finance({ fin, fx, fe, fd, fp, off, setOff, uid }) {
+function Finance({ fin, fx, fe, fd, fp, fg, fi, off, setOff, uid }) {
   const { s, save } = fin
-  const c = computeFin({ s, fixed: fx.rows, exp: fe.rows, dep: fd.rows, per: fp.rows }, off)
-  const [salOpen, setSalOpen] = useState(false), [fixEd, setFixEd] = useState(null), [depK, setDepK] = useState(null)
+  const c = computeFin({ s, fixed: fx.rows, exp: fe.rows, dep: fd.rows, per: fp.rows, inst: fi.rows }, off)
+  const ro = !c.isCur, gs = goalStats(fg.rows, fd.rows)
+  const [salOpen, setSalOpen] = useState(false), [fixEd, setFixEd] = useState(null), [depK, setDepK] = useState(null), [expEd, setExpEd] = useState(null), [histAll, setHistAll] = useState(false), [goalEd, setGoalEd] = useState(null), [instEd, setInstEd] = useState(null)
   const [ff, setFf] = useState({ name: '', amount: '' }), [ef, setEf] = useState({ spent_on: today(), amount: '', category: '', note: '' })
+  const delExp = (x) => { if (window.confirm(`Hapus pengeluaran ${rp(x.amount)}${x.note ? ' (' + x.note + ')' : ''}?`)) fe.del(x.id) }
+  const delGoal = (g) => { if (window.confirm(`Hapus tujuan "${g.name}"? Setoran yang sudah ada tetap dihitung sebagai "Tanpa tujuan".`)) fg.del(g.id) }
+  const delInst = (x) => { if (window.confirm(`Hapus cicilan "${x.name}"? Cicilan ini hilang dari semua periode.`)) fi.del(x.id) }
+  const editable = (d) => c.isCur && d >= c.P.start && d <= c.P.end
+  const hist = histAll ? fe.rows : c.expP, histTotal = sumBy(hist), otherCount = fe.rows.length - c.expP.length
   const pr = fp.rows.find((x) => x.period_start === c.P.start)
   const saveSalary = async (v) => {
     const P2 = periodOf(v.payday, off)
@@ -905,10 +1032,10 @@ function Finance({ fin, fx, fe, fd, fp, off, setOff, uid }) {
     fp.reload(); setSalOpen(false)
   }
   const pct = (n) => (c.salary > 0 ? Math.round((n / c.salary) * 100) : 0)
-  const parts = [[c.fixedTotal, 'bg-amber-500', 'Biaya Rutin'], [c.sv, 'bg-emerald-500', 'Tabungan'], [c.em, 'bg-orange-400', 'Dana darurat'], [Math.max(0, c.avail), 'bg-indigo-500', 'Jatah harian']]
+  const parts = [[c.fixedTotal, 'bg-amber-500', 'Biaya Rutin'], [c.instTotal, 'bg-rose-500', 'Cicilan'], [c.sv, 'bg-emerald-500', 'Tabungan'], [c.em, 'bg-cyan-500', 'Dana darurat'], [Math.max(0, c.avail), 'bg-indigo-500', 'Jatah harian']]
   const tot = sumBy(parts, (p) => p[0]) || 1
   const depList = (kind, all) => [...(all ? fd.rows : c.depP)].filter((d) => d.kind === kind).sort((a, b) => b.deposited_on.localeCompare(a.deposited_on)).slice(0, 3)
-  const Deps = ({ kind, all }) => depList(kind, all).map((d) => <p key={d.id} className="flex justify-between text-xs mt-1.5 font-mono text-slate-500 dark:text-slate-400"><span>{d.deposited_on} · {rp(d.amount)}</span><button className="text-rose-600 dark:text-rose-400" onClick={() => fd.del(d.id)}>Hapus</button></p>)
+  const Deps = ({ kind, all }) => depList(kind, all).map((d) => <p key={d.id} className="flex justify-between text-xs mt-1.5 font-mono text-slate-500 dark:text-slate-400"><span>{d.deposited_on} · {rp(d.amount)}{d.kind === 'savings' && fg.rows.find((g) => g.id === d.goal_id) ? ' · ' + fg.rows.find((g) => g.id === d.goal_id).name : ''}</span><button className="text-rose-600 dark:text-rose-400" onClick={() => fd.del(d.id)}>Hapus</button></p>)
   const paidOf = (x) => (x.paid_periods || []).includes(c.P.start)
   const label = `${fmt(c.P.start)} – ${fmt(c.P.end)}`
   const savedPct = c.sv > 0 ? Math.min(100, Math.round((c.savedP / c.sv) * 100)) : 0
@@ -918,7 +1045,10 @@ function Finance({ fin, fx, fe, fd, fp, off, setOff, uid }) {
     <div className="space-y-5">
       {salOpen && <SalaryModal c={c} s={{ ...s, _amount: pr ? +pr.amount : +s.salary, _extra: pr ? +pr.extra : 0 }} onSave={saveSalary} onClose={() => setSalOpen(false)} />}
       {fixEd && <FixedModal x={fixEd} onSave={(id, v) => { fx.patch(id, v); setFixEd(null) }} onClose={() => setFixEd(null)} />}
-      {depK && <DepositModal kind={depK} onSave={(v) => { fd.add(v); setDepK(null) }} onClose={() => setDepK(null)} />}
+      {expEd && <ExpenseModal x={expEd} onSave={(id, v) => { fe.patch(id, v); setExpEd(null) }} onClose={() => setExpEd(null)} />}
+      {depK && <DepositModal kind={depK} goals={[...fg.rows].reverse()} onSave={(v) => { fd.add(v); setDepK(null) }} onClose={() => setDepK(null)} />}
+      {goalEd && <GoalModal x={goalEd} onSave={(id, v) => { id ? fg.patch(id, v) : fg.add(v); setGoalEd(null) }} onClose={() => setGoalEd(null)} />}
+      {instEd && <InstallModal x={instEd} onSave={(id, v, done) => { id ? fi.patch(id, v) : fi.add({ ...v, start_period: shiftMonth(c.P.start, -done), paid_periods: [] }); setInstEd(null) }} onClose={() => setInstEd(null)} />}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div><h1 className="text-2xl font-bold tracking-tight">Keuangan</h1><p className={`text-sm mt-1 ${sub}`}>Atur gaji bulanan, biaya rutin, tabungan, dan jatah harian.</p></div>
         <div className="flex flex-col items-center gap-2 w-full sm:w-auto sm:flex-row">
@@ -930,118 +1060,155 @@ function Finance({ fin, fx, fe, fd, fp, off, setOff, uid }) {
           <button onClick={() => setOff(0)} disabled={off === 0} className={btn + ' !px-3 !py-1.5 disabled:opacity-40'}>Periode Ini</button>
         </div>
       </div>
-      {c.salary <= 0 && <p className="rounded-xl bg-amber-50 dark:bg-amber-500/10 p-3 text-sm text-amber-800 dark:text-amber-200">Isi gaji dulu lewat tombol Edit di kartu Gaji, supaya jatah harian bisa dihitung.</p>}
-      <div className="grid grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">
-        <Stat t="Gaji periode ini" v={rp(c.salary)} s={<>Gajian tgl {s.payday} · <button className="text-indigo-600 dark:text-indigo-400 font-medium" onClick={() => setSalOpen(true)}>Edit</button></>}>
+      {ro && <p className="rounded-xl bg-slate-100 dark:bg-slate-800 p-3 text-sm text-slate-700 dark:text-slate-300">Periode ini hanya bisa dilihat. Klik "Periode Ini" untuk kembali dan mengubah data.</p>}
+      <fieldset disabled={ro} className="space-y-5 min-w-0 border-0 p-0 m-0 [&_button:disabled]:opacity-40 [&_button:disabled]:cursor-not-allowed [&_input:disabled]:opacity-70 [&_select:disabled]:opacity-70">
+      {c.salary <= 0 && <p className="rounded-xl bg-amber-50 dark:bg-amber-500/10 p-3 text-sm text-amber-800 dark:text-amber-200">{ro ? 'Belum ada data gaji untuk periode ini.' : 'Periode baru dimulai kosong. Atur gaji dulu lewat tombol "Atur Gaji" di kartu Gaji, supaya jatah harian bisa dihitung.'}</p>}
+      <div className="grid grid-cols-2 xl:grid-cols-3 gap-3 sm:gap-4">
+        <Stat t="Gaji periode ini" v={rp(c.salary)} s={<>Gajian tgl {s.payday} · <button className="text-indigo-600 dark:text-indigo-400 font-medium" onClick={() => setSalOpen(true)}>{c.salary > 0 ? 'Edit' : '+ Atur Gaji'}</button></>}>
           <p className={`${cap} mt-3 !text-[11px]`}>Disimpan di bank</p>
           <Field value={s.salary_bank} onSave={(v) => save({ salary_bank: v })} maxLength={40} placeholder="mis. BCA" className="!py-1.5 !text-sm mt-1" />
         </Stat>
         <Stat t="Biaya Rutin" v={rp(c.fixedTotal)} s={`${pct(c.fixedTotal)}% dari gaji`} />
+        <Stat t="Cicilan" v={rp(c.instTotal)} s={`${pct(c.instTotal)}% dari gaji · ${c.instP.length} aktif`} />
         <Stat t="Tabungan" v={rp(c.sv)} s={`${pct(c.sv)}% dari gaji`} />
         <Stat hl t={c.isCur ? 'Jatah hari ini' : 'Jatah per hari'} v={rp(c.isCur ? c.allow : c.base)} s={c.isCur ? `Terpakai ${rp(c.spentToday)} · sisa ${rp(c.allow - c.spentToday)}` : 'Periode ini sudah lewat atau belum mulai'} />
+        <Stat t="Sisa periode" v={rp(c.left)} s={c.isCur ? `Untuk ${c.remDays} hari lagi · terpakai ${rp(c.spent)}` : `Terpakai ${rp(c.spent)} dari ${rp(c.avail)}`} />
       </div>
       <div className={card}>
         <div className="flex flex-wrap justify-between gap-2 mb-3"><h2 className="text-base font-bold">Ke mana gajimu pergi</h2><span className={`text-xs ${sub}`}>{c.isCur ? `Sisa ${rp(c.left)} untuk ${c.remDays} hari lagi` : `Terpakai ${rp(c.spent)} dari ${rp(c.avail)}`}</span></div>
-        {c.avail < 0 && <p className="text-sm text-rose-600 dark:text-rose-400 mb-2">Biaya rutin, tabungan, dan dana darurat melebihi gaji sebesar {rp(-c.avail)}.</p>}
+        {c.salary > 0 && c.avail < 0 && <p className="text-sm text-rose-600 dark:text-rose-400 mb-2">Biaya rutin, cicilan, tabungan, dan dana darurat melebihi gaji sebesar {rp(-c.avail)}.</p>}
         <div className="flex h-3.5 rounded-full overflow-hidden gap-0.5 bg-slate-100 dark:bg-slate-800">{parts.map(([n, col], i) => n > 0 && <div key={i} className={col} style={{ width: `${(n / tot) * 100}%` }} />)}</div>
         <div className="flex flex-wrap gap-x-4 gap-y-1 mt-2.5 text-xs">{parts.map(([n, col, l]) => <span key={l} className="flex items-center gap-1.5"><span className={`w-2.5 h-2.5 rounded-sm ${col}`} />{l} {pct(n)}%</span>)}</div>
       </div>
-      <div className="grid lg:grid-cols-2 gap-4 items-stretch">
-        <div className={card}>
-          <div className="flex justify-between items-center mb-1"><h2 className="text-base font-bold">Biaya Rutin</h2><span className={`text-xs ${sub}`}>{c.paid} dari {fx.rows.length} dibayar</span></div>
-          {fx.rows.length === 0 && <p className={`text-sm py-2 ${sub}`}>Belum ada biaya rutin. Tambah kos, internet, listrik, atau cicilan.</p>}
-          {[...fx.rows].reverse().map((x) => (
-            <div key={x.id} className="flex items-center gap-3 py-2.5 border-b border-slate-100 dark:border-slate-800 last:border-0">
-              <Check on={paidOf(x)} onClick={() => fx.patch(x.id, { paid_periods: paidOf(x) ? x.paid_periods.filter((p) => p !== c.P.start) : [...(x.paid_periods || []), c.P.start] })} />
-              <span className={`flex-1 min-w-0 text-sm ${paidOf(x) ? 'line-through text-slate-400' : ''}`}>{x.name}</span>
-              <span className="font-mono text-sm shrink-0">{rp(x.amount)}</span>
-              <button className="text-xs text-indigo-600 dark:text-indigo-400" onClick={() => setFixEd(x)}>Edit</button><button className="text-xs text-rose-600 dark:text-rose-400" onClick={() => fx.del(x.id)}>Hapus</button>
-            </div>
-          ))}
-          <form className="flex flex-wrap gap-2 mt-3" onSubmit={(e) => { e.preventDefault(); fx.add({ name: ff.name.trim(), amount: +ff.amount || 0 }); setFf({ name: '', amount: '' }) }}>
-            <input className={inp + ' flex-1 min-w-[8rem]'} maxLength={60} placeholder="Nama biaya, mis. Bayar kos" value={ff.name} onChange={(e) => setFf({ ...ff, name: e.target.value })} required />
-            <input className={inp + ' !w-36 shrink-0'} type="number" min="0" placeholder="Nominal" value={ff.amount} onChange={(e) => setFf({ ...ff, amount: e.target.value })} required />
-            <button className={btn + ' shrink-0'}>Tambah</button>
-          </form>
-        </div>
-        <div className={card}>
-          <h2 className="text-base font-bold mb-3">Pengeluaran</h2>
-          <form className="flex flex-wrap gap-2 mb-2" onSubmit={(e) => { e.preventDefault(); fe.add({ spent_on: ef.spent_on, amount: +ef.amount || 0, category: ef.category.trim() || null, note: ef.note.trim() || null }); setEf({ ...ef, amount: '', note: '' }) }}>
-            <input className={inp + ' !w-40 shrink-0'} type="date" value={ef.spent_on} onChange={(e) => setEf({ ...ef, spent_on: e.target.value })} required />
-            <input className={inp + ' !w-32 shrink-0'} type="number" min="1" placeholder="Nominal" value={ef.amount} onChange={(e) => setEf({ ...ef, amount: e.target.value })} required />
-            <select className={inp + ' !w-44 shrink-0'} value={ef.category} onChange={(e) => setEf({ ...ef, category: e.target.value })} aria-label="Kategori">
-              <option value="">Tanpa kategori</option>
-              {FIN_CATS.map((k) => <option key={k.n} value={k.n}>{k.i} {k.n}</option>)}
-            </select>
-            <input className={inp + ' flex-1 min-w-[8rem]'} maxLength={80} placeholder="Catatan" value={ef.note} onChange={(e) => setEf({ ...ef, note: e.target.value })} />
-            <button className={btn + ' shrink-0'}>Tambah</button>
-          </form>
-          <div className="max-h-[320px] overflow-y-auto scroll-thin pr-1">
-            {c.expP.length === 0 && <p className={`text-sm py-2 ${sub}`}>Belum ada pengeluaran di periode ini.</p>}
-            {[...c.expP].sort((a, b) => b.spent_on.localeCompare(a.spent_on)).map((x) => (
-              <div key={x.id} className="flex items-center gap-2.5 py-2.5 border-b border-slate-100 dark:border-slate-800 last:border-0">
-                <span className="text-xs font-mono text-slate-400 w-12 shrink-0">{x.spent_on.slice(8)}/{x.spent_on.slice(5, 7)}</span>
-                {x.category && <CatBadge l={x.category} />}<span className="flex-1 min-w-0 text-sm truncate">{x.note}</span>
-                <span className="font-mono text-sm shrink-0">{rp(x.amount)}</span><button className="text-xs text-rose-600 dark:text-rose-400" onClick={() => fe.del(x.id)}>Hapus</button>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+        <div className="space-y-4 min-w-0">
+          <div className={card}>
+            <div className="flex justify-between items-center mb-1"><h2 className="text-base font-bold">Biaya Rutin</h2><span className={`text-xs ${sub}`}>{c.paid} dari {c.fixedP.length} dibayar</span></div>
+            {c.fixedP.length === 0 && <p className={`text-sm py-2 ${sub}`}>Belum ada biaya rutin di periode ini. Tambah kos, internet, atau listrik.</p>}
+            {[...c.fixedP].reverse().map((x) => (
+              <div key={x.id} className="flex items-center gap-3 py-2.5 border-b border-slate-100 dark:border-slate-800 last:border-0">
+                <Check on={paidOf(x)} onClick={() => fx.patch(x.id, { paid_periods: paidOf(x) ? x.paid_periods.filter((p) => p !== c.P.start) : [...(x.paid_periods || []), c.P.start] })} />
+                <span className={`flex-1 min-w-0 text-sm ${paidOf(x) ? 'line-through text-slate-400' : ''}`}>{x.name}</span>
+                <span className="font-mono text-sm shrink-0">{rp(x.amount)}</span>
+                <button className="text-xs text-indigo-600 dark:text-indigo-400" onClick={() => setFixEd(x)}>Edit</button><button className="text-xs text-rose-600 dark:text-rose-400" onClick={() => fx.del(x.id)}>Hapus</button>
               </div>
             ))}
+            <form className="flex flex-wrap gap-2 mt-3" onSubmit={(e) => { e.preventDefault(); fx.add({ name: ff.name.trim(), amount: +ff.amount || 0, period_start: c.P.start }); setFf({ name: '', amount: '' }) }}>
+              <input className={inp + ' flex-1 min-w-[8rem]'} maxLength={60} placeholder="Nama biaya, mis. Bayar kos" value={ff.name} onChange={(e) => setFf({ ...ff, name: e.target.value })} required />
+              <input className={inp + ' !w-36 shrink-0'} type="number" min="0" placeholder="Nominal" value={ff.amount} onChange={(e) => setFf({ ...ff, amount: e.target.value })} required />
+              <button className={btn + ' shrink-0'}>Tambah</button>
+            </form>
           </div>
-        </div>
-        <div className={card}>
-          <div className="flex justify-between items-center gap-2"><h2 className="text-base font-bold">Tabungan</h2><ModeToggle mode={s.savings_mode} onChange={(m) => save({ savings_mode: m, savings_value: 0 })} /></div>
-          <div className="flex items-center gap-2 mt-3"><Field type="number" value={s.savings_value} onSave={(v) => save({ savings_value: v })} className="!w-28" aria-label="Target tabungan" /><span className="text-sm">{sunit}</span><span className={`text-sm ${sub}`}>{s.savings_mode === 'percent' ? `= ${rp(c.sv)} / periode` : 'per periode'}</span></div>
-          <div className="mt-4"><Bar pct={savedPct} c="bg-emerald-500" /></div>
-          <p className="flex justify-between text-xs font-mono mt-1.5"><span>Sudah ditabung {rp(c.savedP)}</span><span>{savedPct}%</span></p>
-          <p className={`${cap} mt-4 !text-[11px]`}>Disimpan di bank</p>
-          <Field value={s.savings_bank} onSave={(v) => save({ savings_bank: v })} maxLength={40} placeholder="mis. Bank Jago" className="mt-1" />
-          <button onClick={() => setDepK('savings')} className={btn + ' w-full mt-4'}>+ Setor Tabungan</button>
-          <Deps kind="savings" />
-        </div>
-        <div className={card}>
-          <div className="flex justify-between items-center gap-2"><h2 className="text-base font-bold">Dana Darurat</h2><ModeToggle mode={s.em_mode} onChange={(m) => save({ em_mode: m, em_value: 0 })} /></div>
-          <div className="flex items-center gap-2 mt-3"><Field type="number" value={s.em_value} onSave={(v) => save({ em_value: v })} className="!w-28" aria-label="Target dana darurat" /><span className="text-sm">{eunit}</span><span className={`text-sm ${sub}`}>{s.em_mode === 'percent' ? `= ${rp(c.em)} / periode` : 'per periode'}</span></div>
-          <div className="mt-4"><Bar pct={emPct} c="bg-amber-500" /></div>
-          <p className="flex justify-between text-xs font-mono mt-1.5"><span>Sudah disetor {rp(c.emSavedP)}</span><span>{emPct}%</span></p>
-          <p className={`${cap} mt-4 !text-[11px]`}>Disimpan di bank</p>
-          <Field value={s.em_bank} onSave={(v) => save({ em_bank: v })} maxLength={40} placeholder="mis. SeaBank" className="mt-1" />
-          <button onClick={() => setDepK('emergency')} className={btn + ' w-full mt-4 !bg-amber-600 hover:!bg-amber-700'}>+ Setor Dana Darurat</button>
-          <Deps kind="emergency" />
-        </div>
-        <div className={card + ' lg:col-span-2'}>
-          <div className="flex flex-wrap justify-between items-baseline gap-2 mb-4"><h2 className="text-base font-bold">Riwayat Pengeluaran</h2><span className={`text-xs ${sub}`}>{label}</span></div>
-          <div className="grid grid-cols-3 gap-3 mb-5">
-            {[['Total keluar', rp(c.spent)], ['Rata-rata / hari', rp(c.avgDay)], ['Transaksi', c.expP.length]].map(([t, v]) => <div key={t} className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3"><p className="text-[11px] font-mono uppercase text-slate-400">{t}</p><p className="text-base sm:text-lg font-extrabold mt-1 break-words">{v}</p></div>)}
-          </div>
-          {c.expP.length === 0 ? <p className={`text-sm py-2 ${sub}`}>Belum ada pengeluaran di periode ini. Kalau kamu sudah mencatat tapi tidak muncul, cek tanggalnya: periode ini {fmt(c.P.start)} sampai {fmt(c.P.end)}.</p> : (
-            <div className="grid lg:grid-cols-5 gap-6">
-              <div className="lg:col-span-2">
-                <p className={cap + ' mb-3'}>Per kategori</p>
-                {groupCats(c.expP).map(([k, v]) => { const ct = FIN_CATS.find((x) => x.n === k); return (
-                  <div key={k} className="mb-3">
-                    <div className="flex justify-between text-sm mb-1"><span>{ct ? ct.i + ' ' : ''}{k}</span><span className="font-mono">{rp(v)} <span className="text-xs text-slate-400">{c.spent ? Math.round((v / c.spent) * 100) : 0}%</span></span></div>
-                    <Bar pct={c.spent ? (v / c.spent) * 100 : 0} c="bg-indigo-500" />
-                  </div>
-                ) })}
-              </div>
-              <div className="lg:col-span-3">
-                <p className={cap + ' mb-3'}>Per hari <span className="normal-case tracking-normal font-normal">(merah = melebihi jatah harian)</span></p>
-                <div className="max-h-[420px] overflow-y-auto scroll-thin pr-1">
-                  {[...groupDays(c.expP)].reverse().map((g) => (
-                    <div key={g.date} className="mb-3 last:mb-0">
-                      <div className="flex justify-between text-sm font-semibold pb-1 border-b border-slate-100 dark:border-slate-800"><span>{dayLabel(g.date)}</span><span className={`font-mono ${c.base > 0 && g.total > c.base ? 'text-rose-600 dark:text-rose-400' : ''}`}>{rp(g.total)}</span></div>
-                      {g.items.map((x) => (
-                        <div key={x.id} className="flex items-center gap-2.5 py-1.5">
-                          {x.category ? <CatBadge l={x.category} /> : <span className="shrink-0 w-2" />}<span className={`flex-1 min-w-0 text-sm truncate ${sub}`}>{x.note}</span><span className="font-mono text-sm shrink-0">{rp(x.amount)}</span>
-                        </div>
-                      ))}
-                    </div>
-                  ))}
-                </div>
-              </div>
+          <div className={card}>
+            <div className="flex justify-between items-center gap-2"><h2 className="text-base font-bold">Cicilan</h2><span className={`text-xs ${sub}`}>{c.instPaid} dari {c.instP.length} dibayar</span></div>
+            <div className="grid grid-cols-2 gap-3 mt-3 rounded-xl bg-amber-50 dark:bg-amber-500/10 p-3.5">
+              <div><p className="text-[11px] font-mono uppercase text-amber-700/80 dark:text-amber-300/80">Cicilan periode ini</p><p className="text-lg sm:text-xl font-extrabold mt-1 break-words">{rp(c.instTotal)}</p></div>
+              <div className="text-right"><p className="text-[11px] font-mono uppercase text-amber-700/80 dark:text-amber-300/80">Sisa seluruhnya</p><p className="font-mono font-bold mt-1 break-words">{rp(c.instRemain)}</p></div>
             </div>
-          )}
+            {c.instP.length === 0 && <p className={`text-sm py-3 ${sub}`}>Tidak ada cicilan aktif di periode ini.</p>}
+            {[...c.instP].reverse().map((x) => { const i = instIdx(x, c.P); return (
+              <div key={x.id} className="py-3 border-b border-slate-100 dark:border-slate-800 last:border-0">
+                <div className="flex items-center gap-3">
+                  <Check on={paidOf(x)} onClick={() => fi.patch(x.id, { paid_periods: paidOf(x) ? x.paid_periods.filter((p) => p !== c.P.start) : [...(x.paid_periods || []), c.P.start] })} />
+                  <span className={`flex-1 min-w-0 text-sm font-semibold truncate ${paidOf(x) ? 'line-through text-slate-400' : ''}`}>{x.name}</span>
+                  {x.platform && <span className={`shrink-0 whitespace-nowrap px-2 py-0.5 rounded-md border text-[11px] font-mono font-semibold ${DEF}`}>{x.platform}</span>}
+                </div>
+                <div className="flex justify-between gap-2 text-xs mt-1.5 pl-8"><span className={sub}>{rp(x.amount)}{x.due_day ? ` · tgl ${x.due_day}` : ''} · selesai {instEnd(x)}</span><span className="font-mono shrink-0">{i + 1}/{x.tenor}</span></div>
+                <div className="pl-8 mt-1.5"><Bar pct={((i + 1) / x.tenor) * 100} c="bg-amber-500" /></div>
+                <div className="flex justify-end gap-3 mt-1"><button className="text-xs text-indigo-600 dark:text-indigo-400" onClick={() => setInstEd(x)}>Edit</button><button className="text-xs text-rose-600 dark:text-rose-400" onClick={() => delInst(x)}>Hapus</button></div>
+              </div>
+            ) })}
+            <button onClick={() => setInstEd({})} className={btn + ' w-full mt-2 !bg-amber-600 hover:!bg-amber-700'}>+ Tambah Cicilan</button>
+          </div>
+        </div>
+        <div className="space-y-4 min-w-0">
+          <div className={card}>
+            <div className="flex justify-between items-center gap-2"><h2 className="text-base font-bold">Tabungan</h2><ModeToggle mode={s.savings_mode} onChange={(m) => save({ savings_mode: m, savings_value: 0 })} /></div>
+            <div className="flex items-center gap-2 mt-3"><Field type="number" value={s.savings_value} onSave={(v) => save({ savings_value: v })} className="!w-28" aria-label="Target tabungan" /><span className="text-sm">{sunit}</span><span className={`text-sm ${sub}`}>{s.savings_mode === 'percent' ? `= ${rp(c.sv)} / periode` : 'per periode'}</span></div>
+            <div className="mt-4"><Bar pct={savedPct} c="bg-emerald-500" /></div>
+            <p className="flex justify-between text-xs font-mono mt-1.5"><span>Disetor periode ini {rp(c.savedP)}</span><span>{savedPct}%</span></p>
+            <div className="mt-4 rounded-xl bg-indigo-50 dark:bg-indigo-500/10 p-4">
+              <p className="text-[11px] font-mono uppercase text-indigo-700/80 dark:text-indigo-300/80">Total ditabung (semua tujuan)</p>
+              <p className="text-2xl font-extrabold mt-1 break-words text-indigo-800 dark:text-indigo-200">{rp(gs.total)}</p>
+              {gs.targetTotal > 0 && <><div className="mt-2"><Bar pct={Math.min(100, (gs.total / gs.targetTotal) * 100)} /></div><p className={`text-xs mt-1.5 ${sub}`}>{Math.round((gs.total / gs.targetTotal) * 100)}% dari target gabungan {rp(gs.targetTotal)} ({gs.rows.length} tujuan)</p></>}
+            </div>
+            <p className={`${cap} mt-5 mb-1 !text-[11px]`}>Tujuan tabungan</p>
+            {gs.rows.length === 0 && gs.loose === 0 && <p className={`text-sm py-2 ${sub}`}>Belum ada tujuan. Tambah, mis. Laptop Baru atau Liburan.</p>}
+            {[...gs.rows].reverse().map(({ g, saved }) => { const pc = +g.target > 0 ? Math.min(100, Math.round((saved / +g.target) * 100)) : 0; return (
+              <div key={g.id} className="py-3 border-t border-slate-100 dark:border-slate-800 first:border-0">
+                <div className="flex items-center justify-between gap-2"><span className="text-sm font-semibold truncate">{g.name}</span>{g.bank && <span className={`shrink-0 whitespace-nowrap px-2 py-0.5 rounded-md border text-[11px] font-mono font-semibold ${DEF}`}>{g.bank}</span>}</div>
+                <div className="mt-1.5"><Bar pct={pc} c="bg-emerald-500" /></div>
+                <div className="flex justify-between gap-2 text-xs mt-1.5"><span className={sub}>{rp(saved)} dari {rp(g.target)}</span><span className="font-mono">{pc}%</span></div>
+                <div className="flex justify-end gap-3 mt-1"><button className="text-xs text-indigo-600 dark:text-indigo-400" onClick={() => setGoalEd(g)}>Edit</button><button className="text-xs text-rose-600 dark:text-rose-400" onClick={() => delGoal(g)}>Hapus</button></div>
+              </div>
+            ) })}
+            {gs.loose > 0 && <div className="flex justify-between text-sm py-2.5 border-t border-slate-100 dark:border-slate-800"><span className={sub}>Tanpa tujuan</span><span className="font-mono">{rp(gs.loose)}</span></div>}
+            <div className="flex gap-2 mt-3"><button onClick={() => setGoalEd({})} className={ghost + ' flex-1'}>+ Tujuan Baru</button><button onClick={() => setDepK('savings')} className={btn + ' flex-1'}>+ Setor Tabungan</button></div>
+            <Deps kind="savings" />
+          </div>
+          <div className={card}>
+            <div className="flex justify-between items-center gap-2"><h2 className="text-base font-bold">Dana Darurat</h2><ModeToggle mode={s.em_mode} onChange={(m) => save({ em_mode: m, em_value: 0 })} /></div>
+            <div className="flex items-center gap-2 mt-3"><Field type="number" value={s.em_value} onSave={(v) => save({ em_value: v })} className="!w-28" aria-label="Target dana darurat" /><span className="text-sm">{eunit}</span><span className={`text-sm ${sub}`}>{s.em_mode === 'percent' ? `= ${rp(c.em)} / periode` : 'per periode'}</span></div>
+            <div className="mt-4"><Bar pct={emPct} c="bg-amber-500" /></div>
+            <p className="flex justify-between text-xs font-mono mt-1.5"><span>Sudah disetor {rp(c.emSavedP)}</span><span>{emPct}%</span></p>
+            <p className={`${cap} mt-4 !text-[11px]`}>Disimpan di bank</p>
+            <Field value={s.em_bank} onSave={(v) => save({ em_bank: v })} maxLength={40} placeholder="mis. SeaBank" className="mt-1" />
+            <button onClick={() => setDepK('emergency')} className={btn + ' w-full mt-4 !bg-amber-600 hover:!bg-amber-700'}>+ Setor Dana Darurat</button>
+            <Deps kind="emergency" />
+          </div>
         </div>
       </div>
+      <div className={card}>
+        <div className="flex flex-wrap justify-between items-center gap-2 mb-4">
+          <div><h2 className="text-base font-bold">Pengeluaran</h2><span className={`text-xs ${sub}`}>Catat dan pantau uang keluar · {histAll ? 'Semua periode' : label}</span></div>
+          <span className="inline-flex gap-1.5">{[[false, 'Periode ini'], [true, 'Semua']].map(([k, l]) => <button key={l} type="button" onClick={() => setHistAll(k)} className={histAll === k ? btn + ' !px-2.5 !py-1 !text-xs' : ghost + ' !px-2.5 !py-1 !text-xs'}>{l}</button>)}</span>
+        </div>
+        <form className="flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); fe.add({ spent_on: ef.spent_on, amount: +ef.amount || 0, category: ef.category.trim() || null, note: ef.note.trim() || null }); setEf({ ...ef, amount: '', note: '' }) }}>
+          <input className={inp + ' !w-40 shrink-0'} type="date" value={ef.spent_on} onChange={(e) => setEf({ ...ef, spent_on: e.target.value })} required aria-label="Tanggal" />
+          <input className={inp + ' !w-36 shrink-0'} type="number" min="1" placeholder="Nominal (Rp)" value={ef.amount} onChange={(e) => setEf({ ...ef, amount: e.target.value })} required />
+          <select className={inp + ' !w-48 shrink-0'} value={ef.category} onChange={(e) => setEf({ ...ef, category: e.target.value })} aria-label="Kategori">
+            <option value="">Tanpa kategori</option>
+            {FIN_CATS.map((k) => <option key={k.n} value={k.n}>{k.i} {k.n}</option>)}
+          </select>
+          <input className={inp + ' flex-1 min-w-[10rem]'} maxLength={80} placeholder="Catatan, mis. Nasi ayam" value={ef.note} onChange={(e) => setEf({ ...ef, note: e.target.value })} />
+          <button className={btn + ' shrink-0'}>+ Tambah</button>
+        </form>
+        <div className="border-t border-slate-100 dark:border-slate-800 my-5" />
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 sm:gap-3 mb-5">
+          {[['Total keluar', rp(histTotal)], [histAll ? 'Hari tercatat' : 'Rata-rata / hari', histAll ? groupDays(hist).length : rp(c.avgDay)], ['Transaksi', hist.length]].map(([t, v]) => <div key={t} className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3 flex sm:block items-baseline justify-between gap-3"><p className="text-[11px] font-mono uppercase text-slate-400">{t}</p><p className="text-base sm:text-lg font-extrabold sm:mt-1 break-words text-right sm:text-left">{v}</p></div>)}
+        </div>
+        {hist.length === 0 ? <p className={`text-sm py-2 ${sub}`}>Belum ada pengeluaran.</p> : (
+          <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+            <div className="lg:col-span-2 min-w-0">
+              <p className={cap + ' mb-3'}>Per kategori</p>
+              {groupCats(hist).map(([k, v]) => { const ct = FIN_CATS.find((x) => x.n === k); return (
+                <div key={k} className="mb-3">
+                  <div className="flex justify-between text-sm mb-1"><span>{ct ? ct.i + ' ' : ''}{k}</span><span className="font-mono">{rp(v)} <span className="text-xs text-slate-400">{histTotal ? Math.round((v / histTotal) * 100) : 0}%</span></span></div>
+                  <Bar pct={histTotal ? (v / histTotal) * 100 : 0} c="bg-indigo-500" />
+                </div>
+              ) })}
+            </div>
+            <div className="lg:col-span-3 min-w-0">
+              <p className={cap + ' mb-3'}>Per hari {!histAll && <span className="normal-case tracking-normal font-normal">(merah = melebihi jatah harian)</span>}</p>
+              <div className="max-h-[480px] overflow-y-auto scroll-thin pr-1">
+                {[...groupDays(hist)].reverse().map((g) => (
+                  <div key={g.date} className="mb-3 last:mb-0">
+                    <div className="flex justify-between text-sm font-semibold pb-1 border-b border-slate-100 dark:border-slate-800"><span>{dayLabel(g.date)}{histAll ? ' ' + g.date.slice(0, 4) : ''}</span><span className={`font-mono ${!histAll && c.base > 0 && g.total > c.base ? 'text-rose-600 dark:text-rose-400' : ''}`}>{rp(g.total)}</span></div>
+                    {g.items.map((x) => (
+                      <div key={x.id} className="flex items-center gap-2.5 py-1.5">
+                        {x.category ? <CatBadge l={x.category} /> : <span className="shrink-0 w-2" />}<span className={`flex-1 min-w-0 text-sm truncate ${sub}`}>{x.note}</span><span className="font-mono text-sm shrink-0">{rp(x.amount)}</span>
+                        {editable(x.spent_on) ? <><button className="text-xs text-indigo-600 dark:text-indigo-400" onClick={() => setExpEd(x)}>Edit</button><button className="text-xs text-rose-600 dark:text-rose-400" onClick={() => delExp(x)}>Hapus</button></> : <span className="text-[10px] font-mono text-slate-400 shrink-0">lihat saja</span>}
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+        {!histAll && c.expP.length === 0 && otherCount > 0 && <p className={`text-sm mt-1 ${sub}`}>Periode ini belum ada pengeluaran, tapi ada {otherCount} pengeluaran di periode lain. Klik <button className="text-indigo-600 dark:text-indigo-400 font-medium" onClick={() => setHistAll(true)}>Semua</button> atau pindah periode dengan tombol ‹ di atas.</p>}
+      </div>
+      </fieldset>
     </div>
   )
 }
@@ -1077,7 +1244,7 @@ async function exportStreakPdf(rows, email) {
 
 /* ---------- kerangka aplikasi ---------- */
 function Shell({ user }) {
-  const [tab, setTab] = useState('dashboard'), [open, setOpen] = useState(false), [ask, setAsk] = useState(null), [imp, setImp] = useState(false), [xm, setXm] = useState(false), [xerr, setXerr] = useState(''), [fOff, setFOff] = useState(0)
+  const [tab, setTab] = useState('dashboard'), [open, setOpen] = useState(false), [ask, setAsk] = useState(null), [imp, setImp] = useState(false), [xerr, setXerr] = useState(''), [fOff, setFOff] = useState(0)
   const [dark, setDark] = useState(() => (localStorage.getItem('codetrack_theme') || 'dark') === 'dark')
   useEffect(() => { document.documentElement.classList.toggle('dark', dark); localStorage.setItem('codetrack_theme', dark ? 'dark' : 'light') }, [dark])
   const [goal, setGoal] = useState(() => Math.min(12, Math.max(0.5, +localStorage.getItem('codetrack_goal') || 3))), goalReady = useRef(false)
@@ -1089,10 +1256,10 @@ function Shell({ user }) {
     return () => clearTimeout(id)
   }, [goal, user.id])
   const ms = useTable('milestones'), pt = useTable('projects'), pm = useTable('project_milestones')
-  const fx = useTable('finance_fixed'), fe = useTable('finance_expenses'), fd = useTable('finance_deposits'), fp = useTable('finance_periods'), fs = useFinSettings(user)
-  const finData = { s: fs.s, fixed: fx.rows, exp: fe.rows, dep: fd.rows, per: fp.rows }
-  const doExport = async (kind) => { setXm(false); setXerr(''); try { kind === 'pdf' ? await exportFinPdf(finData, fOff, user.email) : exportFinCsv(finData, fOff) } catch { setXerr('Gagal membuat file ekspor.') } }
-  const st = calc(ms.rows), err = ms.err || pt.err || pm.err || fx.err || fe.err || fd.err || fp.err || fs.err || xerr
+  const fx = useTable('finance_fixed'), fe = useTable('finance_expenses'), fd = useTable('finance_deposits'), fp = useTable('finance_periods'), fg = useTable('finance_goals'), fi = useTable('finance_installments'), fs = useFinSettings(user)
+  const finData = { s: fs.s, fixed: fx.rows, exp: fe.rows, dep: fd.rows, per: fp.rows, inst: fi.rows, goals: fg.rows }
+  const doExport = async () => { setXerr(''); try { await exportFinPdf(finData, fOff, user.email) } catch { setXerr('Gagal membuat file ekspor.') } }
+  const st = calc(ms.rows), err = ms.err || pt.err || pm.err || fx.err || fe.err || fd.err || fp.err || fg.err || fi.err || fs.err || xerr
   const GOAL = goal, hrs = st.days[today()] || 0, pending = ms.rows.filter((m) => m.scope === 'daily' && m.status !== 'done').length
   const nav = [['dashboard', 'Dashboard'], ['daily', 'Target Harian'], ['weekly', 'Target Mingguan'], ['projects', 'Proyek'], ['calendar', 'Kalender'], ['finance', 'Keuangan'], ['settings', 'Pengaturan']]
   const go = (k) => { setTab(k); setOpen(false) }
@@ -1129,10 +1296,7 @@ function Shell({ user }) {
           <button onClick={() => setOpen(true)} className="lg:hidden p-2 rounded-xl border border-slate-200 dark:border-slate-700"><Icon cls="w-5 h-5" d='<path d="M4 6h16M4 12h16M4 18h16"/>' /></button>
           <div className="flex items-center gap-2 sm:gap-3 ml-auto">
             {tab === 'finance' && (
-              <div className="relative">
-                <button onClick={() => setXm(!xm)} className={ghost + ' !px-3'}><span className="hidden sm:inline">Ekspor Keuangan</span><span className="sm:hidden">Ekspor</span> ▾</button>
-                {xm && <><div className="fixed inset-0 z-10" onClick={() => setXm(false)} /><div className={card + ' !p-1.5 absolute right-0 top-12 w-44 z-20 shadow-xl'}>{[['pdf', 'Laporan PDF'], ['csv', 'Data CSV']].map(([k, l]) => <button key={k} onClick={() => doExport(k)} className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-slate-100 dark:hover:bg-slate-800">{l}</button>)}</div></>}
-              </div>
+              <button onClick={doExport} className={ghost + ' !px-3'}><span className="hidden sm:inline">Cetak Laporan Keuangan</span><span className="sm:hidden">Ekspor PDF</span></button>
             )}
             {tab !== 'finance' && <button onClick={() => setImp(true)} className={ghost + ' !px-3'}><span className="hidden sm:inline">Import Excel</span><span className="sm:hidden">Import</span></button>}
             {tab !== 'finance' && <button onClick={() => go('daily')} className={btn}>+ <span className="hidden sm:inline">Tambah Target</span></button>}
@@ -1144,12 +1308,12 @@ function Shell({ user }) {
           </div>
         </header>
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
-          {err && <p className="mb-4 rounded-xl bg-rose-50 dark:bg-rose-500/10 p-3 text-sm text-rose-700 dark:text-rose-300">Gagal memuat data: {err}. Pastikan schema.sql sudah dijalankan di Supabase.</p>}
+          {err && <p className="mb-4 rounded-xl bg-rose-50 dark:bg-rose-500/10 p-3 text-sm text-rose-700 dark:text-rose-300">Gagal memuat data: {err}. Pastikan schema.sql dan finance_update.sql sudah dijalankan di Supabase.</p>}
           {tab === 'dashboard' && <Dashboard t={ms} projects={pt.rows} pms={pm.rows} st={st} user={user} onToggle={onToggle} />}
           {(tab === 'daily' || tab === 'weekly') && <Milestones key={tab} t={ms} scope={tab} onToggle={onToggle} />}
           {tab === 'projects' && <Projects pt={pt} pm={pm} />}
           {tab === 'calendar' && <Calendar t={ms} projects={pt.rows} pms={pm.rows} onToggle={onToggle} />}
-          {tab === 'finance' && <Finance fin={fs} fx={fx} fe={fe} fd={fd} fp={fp} off={fOff} setOff={setFOff} uid={user.id} />}
+          {tab === 'finance' && <Finance fin={fs} fx={fx} fe={fe} fd={fd} fp={fp} fg={fg} fi={fi} off={fOff} setOff={setFOff} uid={user.id} />}
           {tab === 'settings' && <Settings email={user.email} dark={dark} setDark={setDark} goal={goal} setGoal={setGoal} ms={ms} pt={pt} pm={pm} onImported={() => { ms.reload(); pt.reload(); pm.reload() }} />}
         </main>
       </div>
