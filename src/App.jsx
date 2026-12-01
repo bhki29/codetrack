@@ -791,18 +791,19 @@ function computeFin({ s, fixed, exp, dep, per, inst = [] }, off = 0) {
   const fixedTotal = sumBy(fixedP), paid = fixedP.filter(paidIn).length
   const instP = inst.filter((x) => instActive(x, P)), instTotal = sumBy(instP), instPaid = instP.filter(paidIn).length
   const instRemain = sumBy(instP, (x) => +x.amount * (x.tenor - instIdx(x, P) - (paidIn(x) ? 1 : 0)))
-  const sv = finTarget(s.savings_mode, s.savings_value, salary), em = finTarget(s.em_mode, s.em_value, salary)
+  const fixedPaidAmt = sumBy(fixedP.filter(paidIn)), instPaidAmt = sumBy(instP.filter(paidIn)) // hanya yang dicentang dibayar yang mengurangi gaji
+  const emSet = pr && pr.em_amount != null ? +pr.em_amount : null
   const inP = (d) => d >= P.start && d <= P.end
   const expP = exp.filter((x) => inP(x.spent_on)), spent = sumBy(expP)
   const spentToday = sumBy(exp.filter((x) => x.spent_on === td)), spentBefore = sumBy(expP.filter((x) => x.spent_on < td))
-  const avail = salary - fixedTotal - instTotal - sv - em, isCur = isCur0
+  const depP = dep.filter((d) => inP(d.deposited_on)), savedP = sumBy(depP.filter((d) => d.kind === 'savings')), emSavedP = sumBy(depP.filter((d) => d.kind === 'emergency'))
+  const sv = savedP, em = emSavedP // tabungan & dana darurat hanya mengurangi gaji saat disetor
+  const avail = salary - fixedPaidAmt - instPaidAmt - sv - em, isCur = isCur0
   const remDays = isCur ? Math.round((new Date(P.next + 'T12:00:00') - new Date(td + 'T12:00:00')) / 864e5) : 0
   const base = P.days ? avail / P.days : 0
   const allow = Math.floor(isCur && remDays > 0 ? (avail - spentBefore) / remDays : base)
-  const depP = dep.filter((d) => inP(d.deposited_on)), savedP = sumBy(depP.filter((d) => d.kind === 'savings'))
-  const emSavedP = sumBy(depP.filter((d) => d.kind === 'emergency'))
   const elapsed = isCur ? Math.max(1, Math.round((new Date(td + 'T12:00:00') - new Date(P.start + 'T12:00:00')) / 864e5) + 1) : P.days
-  return { P, salary, fixedTotal, fixedP, instP, instTotal, instPaid, instRemain, paid, sv, em, avail, spent, spentToday, expP, depP, isCur, remDays, base: Math.floor(base), allow, savedP, emSavedP, elapsed, avgDay: Math.round(spent / (elapsed || 1)), left: avail - spent }
+  return { P, salary, fixedPaidAmt, instPaidAmt, fixedTotal, fixedP, instP, instTotal, instPaid, instRemain, paid, sv, em, avail, spent, spentToday, expP, depP, isCur, remDays, base: Math.floor(base), allow, savedP, emSavedP, emSet, emT: emSet || 0, elapsed, avgDay: Math.round(spent / (elapsed || 1)), left: avail - spent }
 }
 const fmtTgl = (d) => { const [y, m, dd] = d.split('-'); return `${+dd} ${BLN_S[+m - 1]} ${y}` }
 async function exportFinPdf(data, off, email) {
@@ -847,20 +848,30 @@ async function exportFinPdf(data, off, email) {
   doc.text(`${email} | dicetak ${fmtTgl(today())}`, PW / 2, y, { align: 'center' }); y += 4
 
   H('Ringkasan')
+  const minus = (n) => '- ' + rp(n), perDay = c.isCur && c.remDays > 0
+  const totalOut = c.fixedPaidAmt + c.instPaidAmt + c.sv + c.em + c.spent
   table(['Keterangan', 'Nominal'], [
-    [`Gaji (disimpan di ${s.salary_bank || '-'})`, rp(c.salary)], ['Biaya Rutin', rp(c.fixedTotal)], ['Cicilan', rp(c.instTotal)],
-    ['Tabungan (target)', rp(c.sv)], ['Dana darurat (setoran)', rp(c.em)],
-    { c: ['Tersedia untuk jatah harian', rp(c.avail)], bold: true }, ['Jatah dasar per hari', rp(c.base)], ['Total pengeluaran', rp(c.spent)],
+    [`Gaji periode ini (disimpan di ${s.salary_bank || '-'})`, rp(c.salary)],
+    ['Biaya Rutin (sudah dibayar)', minus(c.fixedPaidAmt)], ['Cicilan (sudah dibayar)', minus(c.instPaidAmt)],
+    ['Tabungan (setoran)', minus(c.sv)], ['Dana darurat (setoran)', minus(c.em)],
+    ['Total pengeluaran', minus(c.spent)],
     { c: ['Sisa periode', rp(c.left)], bold: true },
+    [perDay ? `Jatah hari ini (${c.remDays} hari lagi)` : 'Jatah per hari', rp(c.allow)],
+    ...(perDay ? [['Terpakai hari ini', rp(c.spentToday)], ['Sisa jatah hari ini', rp(c.allow - c.spentToday)]] : []),
+  ], [122, 60], ['l', 'r'])
+  table(['Perhitungan', 'Nominal'], [
+    ['Gaji periode ini', rp(c.salary)],
+    ['Total semua pengeluaran', minus(totalOut)],
+    { c: ['Sisa', rp(c.salary - totalOut)], bold: true },
   ], [122, 60], ['l', 'r'])
 
   H(`Biaya Rutin (${c.paid} dari ${c.fixedP.length} dibayar)`)
   if (!c.fixedP.length) note('Belum ada biaya rutin di periode ini.')
-  else table(['No', 'Nama', 'Status', 'Nominal'], [...c.fixedP.map((x, i) => [i + 1, x.name, (x.paid_periods || []).includes(c.P.start) ? 'Dibayar' : 'Belum', rp(x.amount)]), { c: ['', 'Total', '', rp(c.fixedTotal)], bold: true }], [12, 90, 30, 50], ['c', 'l', 'c', 'r'])
+  else table(['No', 'Nama', 'Status', 'Nominal'], [...c.fixedP.map((x, i) => [i + 1, x.name, (x.paid_periods || []).includes(c.P.start) ? 'Dibayar' : 'Belum', rp(x.amount)]), { c: ['', 'Total', '', rp(c.fixedTotal)], bold: true }, { c: ['', 'Total dibayar', '', rp(c.fixedPaidAmt)], bold: true }], [12, 90, 30, 50], ['c', 'l', 'c', 'r'])
 
   H(`Cicilan (${c.instP.length} aktif, ${c.instPaid} dibayar)`)
   if (!c.instP.length) note('Tidak ada cicilan aktif di periode ini.')
-  else table(['No', 'Nama', 'Platform', 'Cicilan ke', 'Status', 'Nominal'], [...c.instP.map((x, i) => [i + 1, x.name, x.platform || '-', `${instIdx(x, c.P) + 1} / ${x.tenor}`, (x.paid_periods || []).includes(c.P.start) ? 'Dibayar' : 'Belum', rp(x.amount)]), { c: ['', 'Total bulan ini', '', '', '', rp(c.instTotal)], bold: true }, { c: ['', 'Sisa seluruh cicilan', '', '', '', rp(c.instRemain)], bold: true }], [10, 52, 30, 24, 22, 44], ['c', 'l', 'l', 'c', 'c', 'r'])
+  else table(['No', 'Nama', 'Platform', 'Cicilan ke', 'Status', 'Nominal'], [...c.instP.map((x, i) => [i + 1, x.name, x.platform || '-', `${instIdx(x, c.P) + 1} / ${x.tenor}`, (x.paid_periods || []).includes(c.P.start) ? 'Dibayar' + ((x.paid_dates || {})[c.P.start] ? ' ' + fmtTgl(x.paid_dates[c.P.start]) : '') : 'Belum', rp(x.amount)]), { c: ['', 'Total bulan ini', '', '', '', rp(c.instTotal)], bold: true }, { c: ['', 'Total dibayar', '', '', '', rp(c.instPaidAmt)], bold: true }, { c: ['', 'Sisa seluruh cicilan', '', '', '', rp(c.instRemain)], bold: true }], [10, 46, 28, 22, 34, 42], ['c', 'l', 'l', 'c', 'c', 'r'])
 
   const gs = goalStats(data.goals || [], data.dep)
   H('Tabungan')
@@ -868,11 +879,11 @@ async function exportFinPdf(data, off, email) {
     ...gs.rows.map(({ g, saved }) => [g.name, g.bank || '-', rp(g.target), rp(saved)]),
     ...(gs.loose ? [['Tanpa tujuan', '-', '-', rp(gs.loose)]] : []),
     { c: ['Total ditabung (semua tujuan)', '', '', rp(gs.total)], bold: true },
-    [`Setoran periode ini (target ${rp(c.sv)})`, '', '', rp(c.savedP)],
+    ['Setoran periode ini', '', '', rp(c.savedP)],
   ], [72, 34, 38, 38], ['l', 'l', 'r', 'r'])
 
   H('Dana Darurat')
-  table(['Keterangan', 'Nominal'], [['Disimpan di', s.em_bank || '-'], [`Setoran periode ini (target ${rp(c.em)})`, rp(c.emSavedP)]], [122, 60], ['l', 'r'])
+  table(['Keterangan', 'Nominal'], [['Disimpan di', s.em_bank || '-'], ['Dana darurat ditentukan', c.emSet == null ? 'Belum ditentukan' : rp(c.emT)], ['Setoran periode ini', rp(c.emSavedP)], ['Progress', `${c.emT > 0 ? Math.min(100, Math.round((c.emSavedP / c.emT) * 100)) : 0}%`]], [122, 60], ['l', 'r'])
 
   H(`Ringkasan Pengeluaran (${c.expP.length} transaksi)`)
   if (!c.expP.length) note('Belum ada pengeluaran tercatat di periode ini.')
@@ -936,7 +947,7 @@ function SalaryModal({ c, s, onSave, onClose }) {
 function FixedModal({ x, onSave, onClose }) {
   const [f, setF] = useState({ name: x.name, amount: x.amount })
   return (
-    <Dialog title="Edit Biaya Rutin" onClose={onClose}>
+    <Dialog title={x.id ? 'Edit Biaya Rutin' : 'Tambah Biaya Rutin'} onClose={onClose}>
       <form onSubmit={(e) => { e.preventDefault(); onSave(x.id, { name: f.name.trim(), amount: +f.amount || 0 }) }} className="space-y-3.5">
         <label className="block"><span className={cap}>Nama biaya</span><input className={inp + ' mt-1.5'} maxLength={60} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} required autoFocus /></label>
         <label className="block"><span className={cap}>Nominal (Rp)</span><input className={inp + ' mt-1.5'} type="number" min="0" value={f.amount} onChange={(e) => setF({ ...f, amount: e.target.value })} required /></label>
@@ -949,7 +960,7 @@ function ExpenseModal({ x, onSave, onClose }) {
   const [f, setF] = useState({ spent_on: x.spent_on, amount: x.amount, category: x.category || '', note: x.note || '' })
   const custom = f.category && !FIN_CATS.some((k) => k.n === f.category)
   return (
-    <Dialog title="Edit Pengeluaran" onClose={onClose}>
+    <Dialog title={x.id ? 'Edit Pengeluaran' : 'Tambah Pengeluaran'} onClose={onClose}>
       <form onSubmit={(e) => { e.preventDefault(); onSave(x.id, { spent_on: f.spent_on, amount: +f.amount || 0, category: f.category.trim() || null, note: f.note.trim() || null }) }} className="space-y-3.5">
         <label className="block"><span className={cap}>Tanggal</span><input className={inp + ' mt-1.5'} type="date" value={f.spent_on} onChange={(e) => setF({ ...f, spent_on: e.target.value })} required autoFocus /></label>
         <label className="block"><span className={cap}>Nominal (Rp)</span><input className={inp + ' mt-1.5'} type="number" min="1" value={f.amount} onChange={(e) => setF({ ...f, amount: e.target.value })} required /></label>
@@ -980,20 +991,56 @@ function GoalModal({ x, onSave, onClose }) {
   )
 }
 const PLATFORMS = ['Shopee PayLater', 'SPinjam', 'Kredivo', 'Akulaku', 'GoPay Later', 'Traveloka PayLater', 'Home Credit', 'Kartu Kredit', 'Bank', 'Leasing']
-function InstallModal({ x, onSave, onClose }) {
-  const [f, setF] = useState({ name: x.name || '', platform: x.platform || '', amount: x.amount || '', tenor: x.tenor || 6, due_day: x.due_day || '', done: 0 })
+function InstallModal({ x, P, onSave, onClose }) {
+  const td = today(), def = td < P.start ? P.start : td > P.end ? P.end : td
+  const [f, setF] = useState({ name: x.name || '', platform: x.platform || '', amount: x.amount || '', tenor: x.tenor || 6, due_day: x.due_day || '', date: def, done: 0 })
+  const submit = (e) => {
+    e.preventDefault()
+    const due = x.id ? (f.due_day ? clampDay(f.due_day) : null) : clampDay(+f.date.slice(8, 10))
+    onSave(x.id, { name: f.name.trim(), platform: f.platform.trim() || null, amount: +f.amount || 0, tenor: Math.min(120, Math.max(1, Math.round(+f.tenor) || 1)), due_day: due }, Math.max(0, Math.round(+f.done) || 0))
+  }
   return (
     <Dialog title={x.id ? 'Edit Cicilan' : 'Tambah Cicilan'} onClose={onClose}>
-      <form onSubmit={(e) => { e.preventDefault(); onSave(x.id, { name: f.name.trim(), platform: f.platform.trim() || null, amount: +f.amount || 0, tenor: Math.min(120, Math.max(1, Math.round(+f.tenor) || 1)), due_day: f.due_day ? clampDay(f.due_day) : null }, Math.max(0, Math.round(+f.done) || 0)) }} className="space-y-3.5">
+      <form onSubmit={submit} className="space-y-3.5">
         <label className="block"><span className={cap}>Cicilan untuk apa</span><input className={inp + ' mt-1.5'} maxLength={60} placeholder="Mis. HP, Motor, Laptop" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} required autoFocus /></label>
         <label className="block"><span className={cap}>Platform</span><input className={inp + ' mt-1.5'} list="fin-plat" maxLength={40} placeholder="Mis. Shopee PayLater, Kredivo" value={f.platform} onChange={(e) => setF({ ...f, platform: e.target.value })} /><datalist id="fin-plat">{PLATFORMS.map((p) => <option key={p} value={p} />)}</datalist></label>
         <div className="grid grid-cols-2 gap-3">
           <label className="block"><span className={cap}>Cicilan / bulan (Rp)</span><input className={inp + ' mt-1.5'} type="number" min="1" value={f.amount} onChange={(e) => setF({ ...f, amount: e.target.value })} required /></label>
           <label className="block"><span className={cap}>Tenor (bulan)</span><input className={inp + ' mt-1.5'} type="number" min="1" max="120" value={f.tenor} onChange={(e) => setF({ ...f, tenor: e.target.value })} required /></label>
-          <label className="block"><span className={cap}>Jatuh tempo tgl</span><input className={inp + ' mt-1.5'} type="number" min="1" max="28" value={f.due_day} onChange={(e) => setF({ ...f, due_day: e.target.value })} /></label>
+          {x.id
+            ? <label className="block"><span className={cap}>Jatuh tempo tgl</span><input className={inp + ' mt-1.5'} type="number" min="1" max="28" value={f.due_day} onChange={(e) => setF({ ...f, due_day: e.target.value })} /></label>
+            : <label className="block"><span className={cap}>Tanggal cicilan</span><input className={inp + ' mt-1.5'} type="date" min={P.start} max={P.end} value={f.date} onChange={(e) => setF({ ...f, date: e.target.value })} required /></label>}
           {!x.id && <label className="block"><span className={cap}>Sudah berjalan (bulan)</span><input className={inp + ' mt-1.5'} type="number" min="0" value={f.done} onChange={(e) => setF({ ...f, done: e.target.value })} /></label>}
         </div>
-        <p className={`text-xs ${sub}`}>Cicilan otomatis muncul di tiap periode sampai tenornya habis. {!x.id && 'Isi "sudah berjalan" kalau cicilan ini sudah dibayar beberapa bulan.'}</p>
+        <p className={`text-xs ${sub}`}>{x.id ? 'Perubahan berlaku untuk semua periode.' : `Pilih tanggal di periode berjalan (${fmt(P.start)} sampai ${fmt(P.end)}). Cicilan langsung muncul di periode ini dan otomatis berlanjut tiap periode sampai tenornya habis. Isi "sudah berjalan" kalau sudah dibayar beberapa bulan.`}</p>
+        <div className="flex justify-end gap-2 pt-1"><button type="button" onClick={onClose} className={ghost}>Batal</button><button className={btn}>Simpan</button></div>
+      </form>
+    </Dialog>
+  )
+}
+function PayInstallModal({ list, pick, P, onSave, onClose }) {
+  const td = today(), def = td < P.start ? P.start : td > P.end ? P.end : td
+  const [f, setF] = useState({ id: pick || (list[0] && list[0].id) || '', on: def })
+  const x = list.find((i) => i.id === f.id)
+  return (
+    <Dialog title="Bayar Cicilan" onClose={onClose}>
+      <form onSubmit={(e) => { e.preventDefault(); if (f.id) onSave(f.id, f.on) }} className="space-y-3.5">
+        <label className="block"><span className={cap}>Cicilan</span><select className={inp + ' mt-1.5'} value={f.id} onChange={(e) => setF({ ...f, id: e.target.value })} required autoFocus>{list.map((i) => <option key={i.id} value={i.id}>{i.name}{i.platform ? ' (' + i.platform + ')' : ''} · {rp(i.amount)}</option>)}</select></label>
+        {x && <p className={`text-sm ${sub}`}>Nominal {rp(x.amount)} · cicilan ke {instIdx(x, P) + 1} dari {x.tenor}</p>}
+        <label className="block"><span className={cap}>Tanggal bayar</span><input className={inp + ' mt-1.5'} type="date" value={f.on} onChange={(e) => setF({ ...f, on: e.target.value })} required /></label>
+        <div className="flex justify-end gap-2 pt-1"><button type="button" onClick={onClose} className={ghost}>Batal</button><button className={btn}>Bayar</button></div>
+      </form>
+    </Dialog>
+  )
+}
+function EmergencyModal({ cur, P, onSave, onClose }) {
+  const [v, setV] = useState(cur ?? '')
+  return (
+    <Dialog title={cur == null ? 'Tentukan Dana Darurat' : 'Edit Dana Darurat'} onClose={onClose}>
+      <form onSubmit={(e) => { e.preventDefault(); onSave(Math.max(0, +v || 0)) }} className="space-y-3.5">
+        <p className={`text-sm ${sub}`}>Berlaku untuk periode {fmt(P.start)} sampai {fmt(P.end)}.</p>
+        <label className="block"><span className={cap}>Dana darurat (Rp)</span><input className={inp + ' mt-1.5'} type="number" min="0" value={v} onChange={(e) => setV(e.target.value)} required autoFocus /></label>
+        <p className={`text-xs ${sub}`}>Nominal ini hanya penentuan. Gajimu baru berkurang saat dana darurat benar-benar disetor.</p>
         <div className="flex justify-end gap-2 pt-1"><button type="button" onClick={onClose} className={ghost}>Batal</button><button className={btn}>Simpan</button></div>
       </form>
     </Dialog>
@@ -1018,7 +1065,7 @@ function Finance({ fin, fx, fe, fd, fp, fg, fi, off, setOff, uid }) {
   const c = computeFin({ s, fixed: fx.rows, exp: fe.rows, dep: fd.rows, per: fp.rows, inst: fi.rows }, off)
   const ro = !c.isCur, gs = goalStats(fg.rows, fd.rows)
   const [salOpen, setSalOpen] = useState(false), [fixEd, setFixEd] = useState(null), [depK, setDepK] = useState(null), [expEd, setExpEd] = useState(null), [histAll, setHistAll] = useState(false), [goalEd, setGoalEd] = useState(null), [instEd, setInstEd] = useState(null)
-  const [ff, setFf] = useState({ name: '', amount: '' }), [ef, setEf] = useState({ spent_on: today(), amount: '', category: '', note: '' })
+  const [payEd, setPayEd] = useState(null), [emOpen, setEmOpen] = useState(false)
   const delExp = (x) => { if (window.confirm(`Hapus pengeluaran ${rp(x.amount)}${x.note ? ' (' + x.note + ')' : ''}?`)) fe.del(x.id) }
   const delGoal = (g) => { if (window.confirm(`Hapus tujuan "${g.name}"? Setoran yang sudah ada tetap dihitung sebagai "Tanpa tujuan".`)) fg.del(g.id) }
   const delInst = (x) => { if (window.confirm(`Hapus cicilan "${x.name}"? Cicilan ini hilang dari semua periode.`)) fi.del(x.id) }
@@ -1032,23 +1079,34 @@ function Finance({ fin, fx, fe, fd, fp, fg, fi, off, setOff, uid }) {
     fp.reload(); setSalOpen(false)
   }
   const pct = (n) => (c.salary > 0 ? Math.round((n / c.salary) * 100) : 0)
-  const parts = [[c.fixedTotal, 'bg-amber-500', 'Biaya Rutin'], [c.instTotal, 'bg-rose-500', 'Cicilan'], [c.sv, 'bg-emerald-500', 'Tabungan'], [c.em, 'bg-cyan-500', 'Dana darurat'], [Math.max(0, c.avail), 'bg-indigo-500', 'Jatah harian']]
+  const parts = [[c.fixedPaidAmt, 'bg-amber-500', 'Biaya Rutin'], [c.instPaidAmt, 'bg-rose-500', 'Cicilan'], [c.sv, 'bg-emerald-500', 'Tabungan'], [c.em, 'bg-cyan-500', 'Dana darurat'], [Math.max(0, c.avail), 'bg-indigo-500', 'Jatah harian']]
   const tot = sumBy(parts, (p) => p[0]) || 1
   const depList = (kind, all) => [...(all ? fd.rows : c.depP)].filter((d) => d.kind === kind).sort((a, b) => b.deposited_on.localeCompare(a.deposited_on)).slice(0, 3)
   const Deps = ({ kind, all }) => depList(kind, all).map((d) => <p key={d.id} className="flex justify-between text-xs mt-1.5 font-mono text-slate-500 dark:text-slate-400"><span>{d.deposited_on} · {rp(d.amount)}{d.kind === 'savings' && fg.rows.find((g) => g.id === d.goal_id) ? ' · ' + fg.rows.find((g) => g.id === d.goal_id).name : ''}</span><button className="text-rose-600 dark:text-rose-400" onClick={() => fd.del(d.id)}>Hapus</button></p>)
   const paidOf = (x) => (x.paid_periods || []).includes(c.P.start)
   const label = `${fmt(c.P.start)} – ${fmt(c.P.end)}`
-  const savedPct = c.sv > 0 ? Math.min(100, Math.round((c.savedP / c.sv) * 100)) : 0
-  const emPct = c.em > 0 ? Math.min(100, Math.round((c.emSavedP / c.em) * 100)) : 0
-  const sunit = s.savings_mode === 'percent' ? '%' : 'Rp', eunit = s.em_mode === 'percent' ? '%' : 'Rp'
+  const emPct = c.emT > 0 ? Math.min(100, Math.round((c.emSavedP / c.emT) * 100)) : 0
+  const unpaidInst = c.instP.filter((x) => !paidOf(x))
+  const payInst = (id, on) => {
+    const x = fi.rows.find((i) => i.id === id); if (!x) return
+    fi.patch(id, { paid_periods: [...(x.paid_periods || []).filter((p) => p !== c.P.start), c.P.start], paid_dates: { ...(x.paid_dates || {}), [c.P.start]: on } }); setPayEd(null)
+  }
+  const unpayInst = (x) => { const d = { ...(x.paid_dates || {}) }; delete d[c.P.start]; fi.patch(x.id, { paid_periods: (x.paid_periods || []).filter((p) => p !== c.P.start), paid_dates: d }) }
+  const saveEm = async (v) => {
+    const { error } = await supabase.from('finance_periods').upsert({ user_id: uid, period_start: c.P.start, amount: pr ? +pr.amount : 0, extra: pr ? +pr.extra : 0, em_amount: v }, { onConflict: 'user_id,period_start' })
+    if (error) window.alert('Gagal menyimpan: ' + error.message + '. Pastikan finance_revisi.sql sudah dijalankan.')
+    fp.reload(); setEmOpen(false)
+  }
   return (
     <div className="space-y-5">
       {salOpen && <SalaryModal c={c} s={{ ...s, _amount: pr ? +pr.amount : +s.salary, _extra: pr ? +pr.extra : 0 }} onSave={saveSalary} onClose={() => setSalOpen(false)} />}
-      {fixEd && <FixedModal x={fixEd} onSave={(id, v) => { fx.patch(id, v); setFixEd(null) }} onClose={() => setFixEd(null)} />}
-      {expEd && <ExpenseModal x={expEd} onSave={(id, v) => { fe.patch(id, v); setExpEd(null) }} onClose={() => setExpEd(null)} />}
+      {fixEd && <FixedModal x={fixEd} onSave={(id, v) => { id ? fx.patch(id, v) : fx.add({ ...v, period_start: c.P.start }); setFixEd(null) }} onClose={() => setFixEd(null)} />}
+      {expEd && <ExpenseModal x={expEd} onSave={(id, v) => { id ? fe.patch(id, v) : fe.add(v); setExpEd(null) }} onClose={() => setExpEd(null)} />}
       {depK && <DepositModal kind={depK} goals={[...fg.rows].reverse()} onSave={(v) => { fd.add(v); setDepK(null) }} onClose={() => setDepK(null)} />}
       {goalEd && <GoalModal x={goalEd} onSave={(id, v) => { id ? fg.patch(id, v) : fg.add(v); setGoalEd(null) }} onClose={() => setGoalEd(null)} />}
-      {instEd && <InstallModal x={instEd} onSave={(id, v, done) => { id ? fi.patch(id, v) : fi.add({ ...v, start_period: shiftMonth(c.P.start, -done), paid_periods: [] }); setInstEd(null) }} onClose={() => setInstEd(null)} />}
+      {instEd && <InstallModal x={instEd} P={c.P} onSave={(id, v, done) => { id ? fi.patch(id, v) : fi.add({ ...v, start_period: shiftMonth(c.P.start, -done), paid_periods: [], paid_dates: {} }); setInstEd(null) }} onClose={() => setInstEd(null)} />}
+      {payEd && <PayInstallModal list={c.instP.filter((x) => !(x.paid_periods || []).includes(c.P.start))} pick={payEd.id} P={c.P} onSave={payInst} onClose={() => setPayEd(null)} />}
+      {emOpen && <EmergencyModal cur={c.emSet} P={c.P} onSave={saveEm} onClose={() => setEmOpen(false)} />}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div><h1 className="text-2xl font-bold tracking-tight">Keuangan</h1><p className={`text-sm mt-1 ${sub}`}>Atur gaji bulanan, biaya rutin, tabungan, dan jatah harian.</p></div>
         <div className="flex flex-col items-center gap-2 w-full sm:w-auto sm:flex-row">
@@ -1068,9 +1126,9 @@ function Finance({ fin, fx, fe, fd, fp, fg, fi, off, setOff, uid }) {
           <p className={`${cap} mt-3 !text-[11px]`}>Disimpan di bank</p>
           <Field value={s.salary_bank} onSave={(v) => save({ salary_bank: v })} maxLength={40} placeholder="mis. BCA" className="!py-1.5 !text-sm mt-1" />
         </Stat>
-        <Stat t="Biaya Rutin" v={rp(c.fixedTotal)} s={`${pct(c.fixedTotal)}% dari gaji`} />
-        <Stat t="Cicilan" v={rp(c.instTotal)} s={`${pct(c.instTotal)}% dari gaji · ${c.instP.length} aktif`} />
-        <Stat t="Tabungan" v={rp(c.sv)} s={`${pct(c.sv)}% dari gaji`} />
+        <Stat t="Biaya Rutin" v={rp(c.fixedPaidAmt)} s={`dibayar · dari total ${rp(c.fixedTotal)}`} />
+        <Stat t="Cicilan" v={rp(c.instPaidAmt)} s={`dibayar · dari total ${rp(c.instTotal)}`} />
+        <Stat t="Tabungan" v={rp(c.sv)} s={`${pct(c.sv)}% dari gaji · sudah disetor`} />
         <Stat hl t={c.isCur ? 'Jatah hari ini' : 'Jatah per hari'} v={rp(c.isCur ? c.allow : c.base)} s={c.isCur ? `Terpakai ${rp(c.spentToday)} · sisa ${rp(c.allow - c.spentToday)}` : 'Periode ini sudah lewat atau belum mulai'} />
         <Stat t="Sisa periode" v={rp(c.left)} s={c.isCur ? `Untuk ${c.remDays} hari lagi · terpakai ${rp(c.spent)}` : `Terpakai ${rp(c.spent)} dari ${rp(c.avail)}`} />
       </div>
@@ -1093,11 +1151,7 @@ function Finance({ fin, fx, fe, fd, fp, fg, fi, off, setOff, uid }) {
                 <button className="text-xs text-indigo-600 dark:text-indigo-400" onClick={() => setFixEd(x)}>Edit</button><button className="text-xs text-rose-600 dark:text-rose-400" onClick={() => fx.del(x.id)}>Hapus</button>
               </div>
             ))}
-            <form className="flex flex-wrap gap-2 mt-3" onSubmit={(e) => { e.preventDefault(); fx.add({ name: ff.name.trim(), amount: +ff.amount || 0, period_start: c.P.start }); setFf({ name: '', amount: '' }) }}>
-              <input className={inp + ' flex-1 min-w-[8rem]'} maxLength={60} placeholder="Nama biaya, mis. Bayar kos" value={ff.name} onChange={(e) => setFf({ ...ff, name: e.target.value })} required />
-              <input className={inp + ' !w-36 shrink-0'} type="number" min="0" placeholder="Nominal" value={ff.amount} onChange={(e) => setFf({ ...ff, amount: e.target.value })} required />
-              <button className={btn + ' shrink-0'}>Tambah</button>
-            </form>
+            <button onClick={() => setFixEd({})} className={btn + ' w-full mt-3'}>+ Tambah Biaya Rutin</button>
           </div>
           <div className={card}>
             <div className="flex justify-between items-center gap-2"><h2 className="text-base font-bold">Cicilan</h2><span className={`text-xs ${sub}`}>{c.instPaid} dari {c.instP.length} dibayar</span></div>
@@ -1109,24 +1163,21 @@ function Finance({ fin, fx, fe, fd, fp, fg, fi, off, setOff, uid }) {
             {[...c.instP].reverse().map((x) => { const i = instIdx(x, c.P); return (
               <div key={x.id} className="py-3 border-b border-slate-100 dark:border-slate-800 last:border-0">
                 <div className="flex items-center gap-3">
-                  <Check on={paidOf(x)} onClick={() => fi.patch(x.id, { paid_periods: paidOf(x) ? x.paid_periods.filter((p) => p !== c.P.start) : [...(x.paid_periods || []), c.P.start] })} />
+                  <Check on={paidOf(x)} onClick={() => (paidOf(x) ? unpayInst(x) : setPayEd({ id: x.id }))} />
                   <span className={`flex-1 min-w-0 text-sm font-semibold truncate ${paidOf(x) ? 'line-through text-slate-400' : ''}`}>{x.name}</span>
                   {x.platform && <span className={`shrink-0 whitespace-nowrap px-2 py-0.5 rounded-md border text-[11px] font-mono font-semibold ${DEF}`}>{x.platform}</span>}
                 </div>
-                <div className="flex justify-between gap-2 text-xs mt-1.5 pl-8"><span className={sub}>{rp(x.amount)}{x.due_day ? ` · tgl ${x.due_day}` : ''} · selesai {instEnd(x)}</span><span className="font-mono shrink-0">{i + 1}/{x.tenor}</span></div>
+                <div className="flex justify-between gap-2 text-xs mt-1.5 pl-8"><span className={sub}>{rp(x.amount)}{x.due_day ? ` · tgl ${x.due_day}` : ''} · selesai {instEnd(x)}{paidOf(x) && (x.paid_dates || {})[c.P.start] ? ` · dibayar ${fmt(x.paid_dates[c.P.start])}` : ''}</span><span className="font-mono shrink-0">{i + 1}/{x.tenor}</span></div>
                 <div className="pl-8 mt-1.5"><Bar pct={((i + 1) / x.tenor) * 100} c="bg-amber-500" /></div>
                 <div className="flex justify-end gap-3 mt-1"><button className="text-xs text-indigo-600 dark:text-indigo-400" onClick={() => setInstEd(x)}>Edit</button><button className="text-xs text-rose-600 dark:text-rose-400" onClick={() => delInst(x)}>Hapus</button></div>
               </div>
             ) })}
-            <button onClick={() => setInstEd({})} className={btn + ' w-full mt-2 !bg-amber-600 hover:!bg-amber-700'}>+ Tambah Cicilan</button>
+            <div className="flex gap-2 mt-3"><button onClick={() => setInstEd({})} className={ghost + ' flex-1'}>+ Tambah Cicilan</button><button onClick={() => setPayEd({ id: '' })} disabled={unpaidInst.length === 0} className={btn + ' flex-1'}>Bayar Cicilan</button></div>
           </div>
         </div>
         <div className="space-y-4 min-w-0">
           <div className={card}>
-            <div className="flex justify-between items-center gap-2"><h2 className="text-base font-bold">Tabungan</h2><ModeToggle mode={s.savings_mode} onChange={(m) => save({ savings_mode: m, savings_value: 0 })} /></div>
-            <div className="flex items-center gap-2 mt-3"><Field type="number" value={s.savings_value} onSave={(v) => save({ savings_value: v })} className="!w-28" aria-label="Target tabungan" /><span className="text-sm">{sunit}</span><span className={`text-sm ${sub}`}>{s.savings_mode === 'percent' ? `= ${rp(c.sv)} / periode` : 'per periode'}</span></div>
-            <div className="mt-4"><Bar pct={savedPct} c="bg-emerald-500" /></div>
-            <p className="flex justify-between text-xs font-mono mt-1.5"><span>Disetor periode ini {rp(c.savedP)}</span><span>{savedPct}%</span></p>
+            <div className="flex justify-between items-center gap-2"><h2 className="text-base font-bold">Tabungan</h2></div>
             <div className="mt-4 rounded-xl bg-indigo-50 dark:bg-indigo-500/10 p-4">
               <p className="text-[11px] font-mono uppercase text-indigo-700/80 dark:text-indigo-300/80">Total ditabung (semua tujuan)</p>
               <p className="text-2xl font-extrabold mt-1 break-words text-indigo-800 dark:text-indigo-200">{rp(gs.total)}</p>
@@ -1144,13 +1195,20 @@ function Finance({ fin, fx, fe, fd, fp, fg, fi, off, setOff, uid }) {
             ) })}
             {gs.loose > 0 && <div className="flex justify-between text-sm py-2.5 border-t border-slate-100 dark:border-slate-800"><span className={sub}>Tanpa tujuan</span><span className="font-mono">{rp(gs.loose)}</span></div>}
             <div className="flex gap-2 mt-3"><button onClick={() => setGoalEd({})} className={ghost + ' flex-1'}>+ Tujuan Baru</button><button onClick={() => setDepK('savings')} className={btn + ' flex-1'}>+ Setor Tabungan</button></div>
-            <Deps kind="savings" />
+            <p className={`${cap} mt-5 mb-1 !text-[11px]`}>Riwayat Tabungan</p>
+            {depList('savings').length === 0 ? <p className={`text-sm py-1 ${sub}`}>Belum ada setoran di periode ini.</p> : <Deps kind="savings" />}
           </div>
           <div className={card}>
-            <div className="flex justify-between items-center gap-2"><h2 className="text-base font-bold">Dana Darurat</h2><ModeToggle mode={s.em_mode} onChange={(m) => save({ em_mode: m, em_value: 0 })} /></div>
-            <div className="flex items-center gap-2 mt-3"><Field type="number" value={s.em_value} onSave={(v) => save({ em_value: v })} className="!w-28" aria-label="Target dana darurat" /><span className="text-sm">{eunit}</span><span className={`text-sm ${sub}`}>{s.em_mode === 'percent' ? `= ${rp(c.em)} / periode` : 'per periode'}</span></div>
-            <div className="mt-4"><Bar pct={emPct} c="bg-amber-500" /></div>
-            <p className="flex justify-between text-xs font-mono mt-1.5"><span>Sudah disetor {rp(c.emSavedP)}</span><span>{emPct}%</span></p>
+            <div className="flex justify-between items-center gap-2"><h2 className="text-base font-bold">Dana Darurat</h2>{c.emSet != null && <button className="text-xs text-indigo-600 dark:text-indigo-400" onClick={() => setEmOpen(true)}>Edit</button>}</div>
+            {c.emSet == null ? (
+              <div className="mt-3 rounded-xl bg-amber-50 dark:bg-amber-500/10 p-4"><p className="text-sm text-amber-800 dark:text-amber-200">Dana darurat periode ini belum ditentukan.</p><button onClick={() => setEmOpen(true)} className={btn + ' w-full mt-3 !bg-amber-600 hover:!bg-amber-700'}>Tentukan Dana Darurat</button></div>
+            ) : (
+              <>
+                <div className="mt-3"><p className="text-[11px] font-mono uppercase text-slate-400">Dana darurat ditentukan</p><p className="text-xl font-extrabold mt-1 break-words">{rp(c.emT)}</p></div>
+                <div className="mt-3"><Bar pct={emPct} c="bg-amber-500" /></div>
+                <p className="flex justify-between text-xs font-mono mt-1.5"><span>Sudah disetor {rp(c.emSavedP)}</span><span>{emPct}%</span></p>
+              </>
+            )}
             <p className={`${cap} mt-4 !text-[11px]`}>Disimpan di bank</p>
             <Field value={s.em_bank} onSave={(v) => save({ em_bank: v })} maxLength={40} placeholder="mis. SeaBank" className="mt-1" />
             <button onClick={() => setDepK('emergency')} className={btn + ' w-full mt-4 !bg-amber-600 hover:!bg-amber-700'}>+ Setor Dana Darurat</button>
@@ -1163,16 +1221,7 @@ function Finance({ fin, fx, fe, fd, fp, fg, fi, off, setOff, uid }) {
           <div><h2 className="text-base font-bold">Pengeluaran</h2><span className={`text-xs ${sub}`}>Catat dan pantau uang keluar · {histAll ? 'Semua periode' : label}</span></div>
           <span className="inline-flex gap-1.5">{[[false, 'Periode ini'], [true, 'Semua']].map(([k, l]) => <button key={l} type="button" onClick={() => setHistAll(k)} className={histAll === k ? btn + ' !px-2.5 !py-1 !text-xs' : ghost + ' !px-2.5 !py-1 !text-xs'}>{l}</button>)}</span>
         </div>
-        <form className="flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); fe.add({ spent_on: ef.spent_on, amount: +ef.amount || 0, category: ef.category.trim() || null, note: ef.note.trim() || null }); setEf({ ...ef, amount: '', note: '' }) }}>
-          <input className={inp + ' !w-40 shrink-0'} type="date" value={ef.spent_on} onChange={(e) => setEf({ ...ef, spent_on: e.target.value })} required aria-label="Tanggal" />
-          <input className={inp + ' !w-36 shrink-0'} type="number" min="1" placeholder="Nominal (Rp)" value={ef.amount} onChange={(e) => setEf({ ...ef, amount: e.target.value })} required />
-          <select className={inp + ' !w-48 shrink-0'} value={ef.category} onChange={(e) => setEf({ ...ef, category: e.target.value })} aria-label="Kategori">
-            <option value="">Tanpa kategori</option>
-            {FIN_CATS.map((k) => <option key={k.n} value={k.n}>{k.i} {k.n}</option>)}
-          </select>
-          <input className={inp + ' flex-1 min-w-[10rem]'} maxLength={80} placeholder="Catatan, mis. Nasi ayam" value={ef.note} onChange={(e) => setEf({ ...ef, note: e.target.value })} />
-          <button className={btn + ' shrink-0'}>+ Tambah</button>
-        </form>
+        <button onClick={() => setExpEd({ spent_on: today(), amount: '', category: '', note: '' })} className={btn + ' w-full sm:w-auto'}>+ Tambah Pengeluaran</button>
         <div className="border-t border-slate-100 dark:border-slate-800 my-5" />
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 sm:gap-3 mb-5">
           {[['Total keluar', rp(histTotal)], [histAll ? 'Hari tercatat' : 'Rata-rata / hari', histAll ? groupDays(hist).length : rp(c.avgDay)], ['Transaksi', hist.length]].map(([t, v]) => <div key={t} className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3 flex sm:block items-baseline justify-between gap-3"><p className="text-[11px] font-mono uppercase text-slate-400">{t}</p><p className="text-base sm:text-lg font-extrabold sm:mt-1 break-words text-right sm:text-left">{v}</p></div>)}
